@@ -1832,6 +1832,16 @@ struct App {
     /// renders `synced HH:MM` or `sync failed`.
     last_sync: Option<DateTime<Local>>,
     sync_ok: bool,
+    /// Last time a sync cycle ran (write-triggered or tick). The event loop
+    /// ticks when the stored `sync_interval` elapses with no key pending.
+    last_tick: Instant,
+    /// Idle tick period from `SIAP_SYNC_INTERVAL`. `None` disables the
+    /// background tick; write-triggered sync still runs.
+    sync_interval: Option<Duration>,
+    /// Test-only sync stub. `Some(Ok)` / `Some(Err)` forces `run_sync`
+    /// without spawning `task sync`, so backend tests stay hermetic.
+    #[cfg(test)]
+    sync_stub: Option<Result<String, String>>,
 }
 
 impl App {
@@ -1868,6 +1878,10 @@ impl App {
             taskrc_path: None,
             last_sync: None,
             sync_ok: true,
+            last_tick: Instant::now(),
+            sync_interval: sync_interval_from_env(),
+            #[cfg(test)]
+            sync_stub: None,
         };
         // Mock tasks seed the offline fallback; live data reseeds on load.
         app.sync_projects();
@@ -1999,10 +2013,76 @@ impl App {
         self.clamp_cursor();
     }
 
-    /// Run backend writes in order, then re-export once on success.
+    /// Run `task sync` for auto-sync. Test builds can force the outcome
+    /// with `sync_stub` so backend tests stay hermetic; otherwise the real
+    /// subprocess runs through the same env-aware runner as writes.
+    fn run_sync(&self) -> Result<String, String> {
+        #[cfg(test)]
+        {
+            if let Some(stub) = &self.sync_stub {
+                return stub.clone();
+            }
+        }
+        if !self.uses_backend() {
+            return Ok(String::new());
+        }
+        let args = backend::sync_args();
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run_backend(&refs)
+    }
+
+    /// Run `task sync` then re-export, resetting the tick timer.
+    /// Returns the sync failure message when sync failed but the refresh
+    /// still ran (warn-but-keep-local). Refresh failures toast and preserve
+    /// state as before; the header reflects a sync-step failure.
+    fn sync_and_refresh(&mut self) -> Option<String> {
+        let sync_err = self.run_sync().err();
+        self.last_tick = Instant::now();
+        self.refresh_from_backend();
+        if self.toast.starts_with("refresh failed") {
+            return sync_err;
+        }
+        if sync_err.is_some() {
+            self.last_sync = Some(Local::now());
+            self.sync_ok = false;
+        }
+        sync_err
+    }
+
+    /// Background tick: `task sync` plus a re-export while idle.
+    /// Silent on success (header `synced HH:MM` updates); on sync failure
+    /// the re-export still runs, the header shows `sync failed`, and the
+    /// toast warns. Never runs two syncs concurrently: the event loop is
+    /// single-threaded, so a tick never overlaps a commit.
+    fn auto_sync_tick(&mut self) {
+        if !self.uses_backend() {
+            return;
+        }
+        let sync_err = self.sync_and_refresh();
+        if self.toast.starts_with("refresh failed") {
+            return;
+        }
+        if let Some(e) = sync_err {
+            self.set_toast(format!("sync failed: {e}"));
+        }
+    }
+
+    /// True when the idle tick is due. Disabled (`None`) never ticks;
+    /// otherwise defers to `should_sync_tick` with the stored interval.
+    fn auto_sync_due(&self, now: Instant) -> bool {
+        match self.sync_interval {
+            None => false,
+            Some(interval) => should_sync_tick(self.last_tick, now, interval),
+        }
+    }
+
+    /// Run backend writes in order, then `task sync`, then re-export once.
     /// A failed write toasts with stderr and preserves the list,
-    /// selection, and cursor (no refresh, no state cleared).
-    /// Returns true when the writes and the refresh both succeeded.
+    /// selection, and cursor (no sync, no refresh).
+    /// A failed sync still re-exports: the local write is kept, the toast
+    /// reports the sync failure, and `sync_ok` is false.
+    /// Returns true when the writes and the refresh both succeeded
+    /// (including warn-but-keep-local sync failures).
     fn backend_commit(
         &mut self,
         batches: &[Vec<String>],
@@ -2016,9 +2096,13 @@ impl App {
                 return false;
             }
         }
-        self.refresh_from_backend();
+        let sync_err = self.sync_and_refresh();
         if self.toast.starts_with("refresh failed") {
             return false;
+        }
+        if let Some(e) = sync_err {
+            self.set_toast(format!("{ok_toast} · sync failed: {e}"));
+            return true;
         }
         self.set_toast(ok_toast.to_string());
         true
@@ -2258,19 +2342,10 @@ impl App {
 
     fn undo(&mut self) {
         if self.uses_backend() {
-            let refs = ["rc.confirmation=no", "undo"];
-            match self.run_backend(&refs) {
-                Ok(_) => {
-                    self.undo_snapshot = None;
-                    self.refresh_from_backend();
-                    if !self.toast.starts_with("refresh failed") {
-                        self.set_toast("undone".into());
-                    }
-                    self.cursor_to_first_task();
-                }
-                Err(e) => {
-                    self.set_toast(format!("undo failed: {e}"));
-                }
+            let batch = vec!["rc.confirmation=no".to_string(), "undo".to_string()];
+            if self.backend_commit(&[batch], "undone", "undo failed") {
+                self.undo_snapshot = None;
+                self.cursor_to_first_task();
             }
             return;
         }
@@ -3110,8 +3185,8 @@ impl App {
             self.set_toast("recurrence needs a due date".into());
             return;
         }
-        // Write-through: `task add` then re-export on success. The draft
-        // section (from `a` on a section context) rides along as
+        // Write-through: `task add` then sync + re-export on success.
+        // The draft section (from `a` on a section context) rides along as
         // `siapsection:`; empty stays unsectioned.
         if self.uses_backend() {
             let prio = if self.add.prio_set {
@@ -3129,25 +3204,14 @@ impl App {
                 &recur,
                 &self.add.section,
             );
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            match self.run_backend(&refs) {
-                Ok(_) => {
-                    self.refresh_from_backend();
-                    self.add.clear_desc();
-                    self.add.clear_filter();
-                    self.add.picker = 0;
-                    self.add.depends.clear();
-                    self.add.recur.clear();
-                    self.add.focus = AddFocus::Desc;
-                    // Preserve a success toast unless refresh already failed.
-                    if !self.toast.starts_with("refresh failed") {
-                        self.set_toast("created 1 task · esc done".into());
-                    }
-                    self.clamp_cursor();
-                }
-                Err(e) => {
-                    self.set_toast(format!("add failed: {e}"));
-                }
+            if self.backend_commit(&[args], "created 1 task · esc done", "add failed") {
+                self.add.clear_desc();
+                self.add.clear_filter();
+                self.add.picker = 0;
+                self.add.depends.clear();
+                self.add.recur.clear();
+                self.add.focus = AddFocus::Desc;
+                self.clamp_cursor();
             }
             return;
         }
@@ -3452,7 +3516,7 @@ impl App {
             _ => (Vec::new(), Vec::new()),
         };
         self.push_undo();
-        // Write-through: `task <uuid> modify` then re-export on success.
+        // Write-through: `task <uuid> modify` then sync + re-export.
         // Failures toast and preserve list/selection/cursor.
         if self.uses_backend() {
             if clearing_recur {
@@ -3461,18 +3525,36 @@ impl App {
                 for uuid in &previous_recurring {
                     if let Err(e) = self.detach_recurring_task(uuid) {
                         self.set_toast(format!("recurrence detach failed: {e}"));
-                        self.refresh_from_backend();
+                        let sync_err = self.sync_and_refresh();
+                        if !self.toast.starts_with("refresh failed") {
+                            if let Some(s) = sync_err {
+                                let cur = self.toast.clone();
+                                self.set_toast(format!("{cur} · sync failed: {s}"));
+                            }
+                        }
                         return;
                     }
                 }
                 if let Err(e) = self.remove_recurring_series(&recurring_parent, &later_recurring) {
                     self.set_toast(format!("recurrence cleanup failed: {e}"));
-                    self.refresh_from_backend();
+                    let sync_err = self.sync_and_refresh();
+                    if !self.toast.starts_with("refresh failed") {
+                        if let Some(s) = sync_err {
+                            let cur = self.toast.clone();
+                            self.set_toast(format!("{cur} · sync failed: {s}"));
+                        }
+                    }
                     return;
                 }
                 if let Err(e) = self.detach_recurring_task(&task_id) {
                     self.set_toast(format!("recurrence detach failed: {e}"));
-                    self.refresh_from_backend();
+                    let sync_err = self.sync_and_refresh();
+                    if !self.toast.starts_with("refresh failed") {
+                        if let Some(s) = sync_err {
+                            let cur = self.toast.clone();
+                            self.set_toast(format!("{cur} · sync failed: {s}"));
+                        }
+                    }
                     return;
                 }
             }
@@ -3512,7 +3594,13 @@ impl App {
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 if let Err(e) = self.run_backend(&refs) {
                     self.set_toast(format!("depends failed: {e}"));
-                    self.refresh_from_backend();
+                    let sync_err = self.sync_and_refresh();
+                    if !self.toast.starts_with("refresh failed") {
+                        if let Some(s) = sync_err {
+                            let cur = self.toast.clone();
+                            self.set_toast(format!("{cur} · sync failed: {s}"));
+                        }
+                    }
                     return;
                 }
             }
@@ -3521,11 +3609,17 @@ impl App {
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 if let Err(e) = self.run_backend(&refs) {
                     self.set_toast(format!("depends failed: {e}"));
-                    self.refresh_from_backend();
+                    let sync_err = self.sync_and_refresh();
+                    if !self.toast.starts_with("refresh failed") {
+                        if let Some(s) = sync_err {
+                            let cur = self.toast.clone();
+                            self.set_toast(format!("{cur} · sync failed: {s}"));
+                        }
+                    }
                     return;
                 }
             }
-            self.refresh_from_backend();
+            let sync_err = self.sync_and_refresh();
             // Re-sync the draft to the saved values (short IDs can shift and
             // text saves trim) so a later `e` + `esc` compares clean instead
             // of showing a stale `● unsaved`.
@@ -3564,7 +3658,11 @@ impl App {
                 }
             }
             if !self.toast.starts_with("refresh failed") {
-                self.set_toast("saved".into());
+                if let Some(s) = sync_err {
+                    self.set_toast(format!("saved · sync failed: {s}"));
+                } else {
+                    self.set_toast("saved".into());
+                }
             }
             return;
         }
@@ -3906,18 +4004,10 @@ impl App {
             return;
         }
         self.push_undo();
-        if self.uses_backend() {
+        let used_backend = self.uses_backend();
+        if used_backend {
             let args = backend::build_annotate_args(&task_id, &text);
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            match self.run_backend(&refs) {
-                Ok(_) => {}
-                Err(e) => {
-                    self.set_toast(format!("annotate failed: {e}"));
-                    return;
-                }
-            }
-            self.refresh_from_backend();
-            if self.toast.starts_with("refresh failed") {
+            if !self.backend_commit(&[args], "annotated", "annotate failed") {
                 return;
             }
         } else if let Some(t) = self.tasks.iter_mut().find(|t| t.uuid == task_id) {
@@ -3938,7 +4028,9 @@ impl App {
         if let Some(p) = self.popup.as_mut() {
             p.annotation_idx = task_len.saturating_sub(1);
         }
-        self.set_toast("annotated".into());
+        if !used_backend {
+            self.set_toast("annotated".into());
+        }
     }
 
     /// Remove the selected annotation via `task <uuid> denotate <text>`.
@@ -3957,15 +4049,10 @@ impl App {
             }
         };
         self.push_undo();
-        if self.uses_backend() {
+        let used_backend = self.uses_backend();
+        if used_backend {
             let args = backend::build_denotate_args(&task_id, &target);
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            if let Err(e) = self.run_backend(&refs) {
-                self.set_toast(format!("denotate failed: {e}"));
-                return;
-            }
-            self.refresh_from_backend();
-            if self.toast.starts_with("refresh failed") {
+            if !self.backend_commit(&[args], "annotation removed", "denotate failed") {
                 return;
             }
         } else if let Some(t) = self.tasks.iter_mut().find(|t| t.uuid == task_id) {
@@ -3981,7 +4068,9 @@ impl App {
             p.annotation_idx = p.annotation_idx.min(remaining);
             p.annotating = false;
         }
-        self.set_toast("annotation removed".into());
+        if !used_backend {
+            self.set_toast("annotation removed".into());
+        }
     }
 
     /// Cycle the selected annotation with clamping.
@@ -4052,6 +4141,8 @@ fn print_help() {
     println!("     ! priority · & depends · * recur · + more · ↑/↓/Tab pick · Enter apply");
     println!("Inspector: j/k fields · e edit one field · Tab/↑/↓ choose · ←/→ cursor");
     println!("           Enter apply+save · esc close (VIEW) / discard field (EDIT) · d done");
+    println!();
+    println!("Env: SIAP_SYNC_INTERVAL idle auto-sync seconds (default 60, 0 disables).");
 }
 
 // ---------------------------------------------------------------------------
@@ -4078,6 +4169,9 @@ fn run() -> io::Result<()> {
         app.expire_toast();
         term.draw(|f| render(f, &app))?;
         if !event::poll(Duration::from_millis(120))? {
+            if app.auto_sync_due(Instant::now()) {
+                app.auto_sync_tick();
+            }
             continue;
         }
         if let Event::Key(k) = event::read()? {
@@ -5516,6 +5610,36 @@ const SPLIT_MIN_WIDTH: u16 = 100;
 const INSPECTOR_WIDTH: u16 = 54;
 /// Blank gutter between the list and the inspector.
 const INSPECTOR_GAP: u16 = 6;
+
+/// Background auto-sync default. The `run()` event loop runs
+/// `task sync` plus a re-export when the stored interval passes with no key
+/// pending. Overridden at startup by `SIAP_SYNC_INTERVAL`.
+const SYNC_TICK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Resolve the idle tick period from a raw `SIAP_SYNC_INTERVAL` value.
+/// `None` disables the background tick; anything missing, empty,
+/// non-numeric, or negative falls back to `SYNC_TICK_INTERVAL`.
+fn resolve_sync_interval(raw: Option<&str>) -> Option<Duration> {
+    let text = raw.map(str::trim).unwrap_or_default();
+    if text.is_empty() {
+        return Some(SYNC_TICK_INTERVAL);
+    }
+    match text.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(_) => Some(SYNC_TICK_INTERVAL),
+    }
+}
+
+/// Read `SIAP_SYNC_INTERVAL` from the process environment once at startup.
+fn sync_interval_from_env() -> Option<Duration> {
+    resolve_sync_interval(std::env::var("SIAP_SYNC_INTERVAL").ok().as_deref())
+}
+
+/// Pure tick check so tests can advance the clock without sleeping.
+fn should_sync_tick(last: Instant, now: Instant, interval: Duration) -> bool {
+    now.duration_since(last) >= interval
+}
 
 fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
@@ -6983,6 +7107,13 @@ mod smoke {
         let mut app = App::new();
         app.taskdata_dir = Some(dir);
         app.taskrc_path = Some(rc);
+        // Pin the tick period so backend tests stay deterministic even when
+        // `SIAP_SYNC_INTERVAL` is set in the environment.
+        app.sync_interval = Some(SYNC_TICK_INTERVAL);
+        // Auto-sync would hit the real `task sync` (unconfigured → failure).
+        // Stub it to success so existing round-trip tests stay deterministic;
+        // dedicated auto-sync tests override the stub per case.
+        app.sync_stub = Some(Ok(String::new()));
         app.bootstrap_backend();
         app
     }
@@ -7372,6 +7503,231 @@ mod smoke {
         assert!(
             app.task(&b3).is_none() && app.task(&b4).is_none(),
             "bulk delete removes both"
+        );
+    }
+
+    #[test]
+    fn backend_commit_sync_success_and_failure_keep_local() {
+        let mut app = backend_app();
+        app.view = View::All;
+        seed(&mut app, &["sync round-trip"]);
+        let id = uuid_of(&app, "sync round-trip");
+        goto(&mut app, &id);
+        // Sync succeeds: write lands, toast is the ok toast, header is synced.
+        let ok = app.backend_commit(
+            &[backend::build_tag_args(&id, &["synced".to_string()], &[])],
+            "tagged",
+            "tag failed",
+        );
+        assert!(ok, "commit succeeds with sync");
+        assert_eq!(app.toast, "tagged");
+        assert!(app.sync_ok, "header ok after sync");
+        assert!(app.last_sync.is_some(), "sync time recorded");
+        assert!(
+            app.task(&id).unwrap().tags.contains(&"synced".to_string()),
+            "local write kept on sync success"
+        );
+        let held = app.cursor_id().expect("cursor held");
+        assert_eq!(held, id);
+        // Sync fails: local write still lands and re-exports, toast warns.
+        app.sync_stub = Some(Err("offline".to_string()));
+        let ok = app.backend_commit(
+            &[backend::build_tag_args(&id, &["kept".to_string()], &[])],
+            "tagged",
+            "tag failed",
+        );
+        assert!(ok, "failing sync still reports the write as kept");
+        assert!(
+            app.toast.contains("tagged") && app.toast.contains("sync failed"),
+            "toast names both facts: {}",
+            app.toast
+        );
+        assert!(!app.sync_ok, "header shows sync failed");
+        assert!(app.last_sync.is_some(), "failure time recorded");
+        assert!(
+            app.task(&id).unwrap().tags.contains(&"kept".to_string()),
+            "local write survives a failing sync"
+        );
+        assert_eq!(
+            app.cursor_id().as_deref(),
+            Some(id.as_str()),
+            "cursor holds by uuid across warn-but-keep-local"
+        );
+    }
+
+    #[test]
+    fn header_sync_state_reflects_auto_sync() {
+        use chrono::TimeZone;
+        let mut app = App::new();
+        let when = chrono::Local
+            .with_ymd_and_hms(2026, 5, 1, 9, 41, 0)
+            .unwrap();
+        app.last_sync = Some(when);
+        app.sync_ok = true;
+        let backend = TestBackend::new(80, 40);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let header: String = buf
+            .content()
+            .chunks(80)
+            .next()
+            .unwrap()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            header.contains("synced 09:41"),
+            "completed auto-sync shows synced HH:MM: {header}"
+        );
+        app.sync_ok = false;
+        let backend = TestBackend::new(80, 40);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let header: String = buf
+            .content()
+            .chunks(80)
+            .next()
+            .unwrap()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            header.contains("sync failed"),
+            "failed auto-sync warns in the header: {header}"
+        );
+    }
+
+    #[test]
+    fn background_tick_runs_sync_and_holds_cursor() {
+        let mut app = backend_app();
+        app.view = View::All;
+        seed(&mut app, &["tick hold"]);
+        let id = uuid_of(&app, "tick hold");
+        goto(&mut app, &id);
+        // Interval elapsed: the tick should fire.
+        app.last_tick = Instant::now() - SYNC_TICK_INTERVAL - Duration::from_secs(1);
+        assert!(
+            should_sync_tick(app.last_tick, Instant::now(), SYNC_TICK_INTERVAL),
+            "elapsed interval ticks"
+        );
+        // Fresh timer: no tick yet.
+        assert!(
+            !should_sync_tick(Instant::now(), Instant::now(), SYNC_TICK_INTERVAL),
+            "fresh timer does not tick"
+        );
+        app.auto_sync_tick();
+        assert!(app.sync_ok, "tick sync ok");
+        assert!(app.last_sync.is_some(), "tick records sync time");
+        assert_eq!(
+            app.cursor_id().as_deref(),
+            Some(id.as_str()),
+            "tick holds cursor by uuid across re-export"
+        );
+        // Failing tick keeps rows and warns.
+        app.sync_stub = Some(Err("offline".to_string()));
+        app.last_tick = Instant::now() - SYNC_TICK_INTERVAL - Duration::from_secs(1);
+        app.auto_sync_tick();
+        assert!(!app.sync_ok, "failed tick marks sync failed");
+        assert!(
+            app.toast.contains("sync failed"),
+            "failed tick toasts: {}",
+            app.toast
+        );
+        assert!(app.task(&id).is_some(), "failed tick keeps local rows");
+        assert_eq!(
+            app.cursor_id().as_deref(),
+            Some(id.as_str()),
+            "failed tick still holds cursor"
+        );
+    }
+
+    #[test]
+    fn sync_interval_parsing() {
+        assert_eq!(
+            resolve_sync_interval(None),
+            Some(SYNC_TICK_INTERVAL),
+            "missing defaults to 60s"
+        );
+        assert_eq!(
+            resolve_sync_interval(Some("")),
+            Some(SYNC_TICK_INTERVAL),
+            "empty defaults to 60s"
+        );
+        assert_eq!(
+            resolve_sync_interval(Some("   ")),
+            Some(SYNC_TICK_INTERVAL),
+            "whitespace defaults to 60s"
+        );
+        assert_eq!(resolve_sync_interval(Some("0")), None, "0 disables");
+        assert_eq!(
+            resolve_sync_interval(Some(" 0 ")),
+            None,
+            "padded 0 disables"
+        );
+        assert_eq!(
+            resolve_sync_interval(Some("10")),
+            Some(Duration::from_secs(10)),
+            "positive sets the period"
+        );
+        assert_eq!(
+            resolve_sync_interval(Some(" 90 ")),
+            Some(Duration::from_secs(90)),
+            "padded positive sets the period"
+        );
+        assert_eq!(
+            resolve_sync_interval(Some("abc")),
+            Some(SYNC_TICK_INTERVAL),
+            "non-numeric defaults to 60s"
+        );
+        assert_eq!(
+            resolve_sync_interval(Some("-5")),
+            Some(SYNC_TICK_INTERVAL),
+            "negative defaults to 60s"
+        );
+    }
+
+    #[test]
+    fn sync_interval_env_defaults() {
+        let prev = std::env::var("SIAP_SYNC_INTERVAL").ok();
+        // Missing → 60s default.
+        unsafe { std::env::remove_var("SIAP_SYNC_INTERVAL") };
+        assert_eq!(
+            App::new().sync_interval,
+            Some(SYNC_TICK_INTERVAL),
+            "unset defaults to 60s"
+        );
+        // `0` → disabled.
+        unsafe { std::env::set_var("SIAP_SYNC_INTERVAL", "0") };
+        assert_eq!(App::new().sync_interval, None, "0 disables the tick");
+        match prev {
+            Some(v) => unsafe { std::env::set_var("SIAP_SYNC_INTERVAL", v) },
+            None => unsafe { std::env::remove_var("SIAP_SYNC_INTERVAL") },
+        }
+    }
+
+    #[test]
+    fn disabled_interval_never_ticks() {
+        let mut app = App::new();
+        app.sync_interval = None;
+        // Past the default period: still no tick when disabled.
+        app.last_tick = Instant::now() - SYNC_TICK_INTERVAL - Duration::from_secs(1);
+        assert!(
+            !app.auto_sync_due(Instant::now()),
+            "disabled interval never ticks"
+        );
+        // A stored custom interval gates the tick instead of the default.
+        app.sync_interval = Some(Duration::from_secs(10));
+        app.last_tick = Instant::now() - Duration::from_secs(11);
+        assert!(
+            app.auto_sync_due(Instant::now()),
+            "elapsed custom interval ticks"
+        );
+        app.last_tick = Instant::now();
+        assert!(
+            !app.auto_sync_due(Instant::now()),
+            "fresh custom timer does not tick"
         );
     }
 
@@ -8462,7 +8818,7 @@ mod smoke {
     }
 
     #[test]
-    fn rows_use_two_lines_without_id_and_blocked_by_ids() {
+    fn rows_use_two_lines_with_id_and_blocked_by_ids() {
         let mut app = App::new();
         app.view = View::All;
         let lines = draw_lines(&app);
@@ -8475,35 +8831,40 @@ mod smoke {
 
         // Description line: priority dot, start column, urgency — no ID.
         assert!(title.contains('●'), "priority dot renders");
-        assert!(!title.contains('3'), "main list drops the ID column");
+        assert!(!title.contains('3'), "first line drops the ID column");
         assert!(title.contains("11.4"), "urgency renders on the right");
         assert!(title.contains("Reply to Nadia"), "description renders");
 
-        // Metadata line: due, project, tags, blocked-by trailer in order.
+        // Metadata line: id, due, project, tags, blocked-by trailer in order.
         for part in ["today 17:00", "work", "#legal", "blocked by 12"] {
             assert!(meta.contains(part), "metadata shows {part}");
         }
+        let id = meta.find('3').unwrap();
         let due = meta.find("today 17:00").unwrap();
         let project = meta.find("work").unwrap();
         let tag = meta.find("#legal").unwrap();
         let blocked = meta.find("blocked by 12").unwrap();
-        assert!(due < project && project < tag && tag < blocked);
+        assert!(id < due && due < project && project < tag && tag < blocked);
         assert!(!meta.contains("● work"), "project name has no dot prefix");
         assert!(
-            meta.starts_with("today 17:00"),
-            "metadata starts with due, no leading separator"
+            meta.starts_with('3'),
+            "metadata starts with the short ID, no leading separator"
         );
 
         // A task with no due date shows no dash and no leading separator:
-        // the line starts directly with the first present segment.
+        // the line starts with the ID followed directly by the first present segment.
         let idx = lines
             .iter()
             .position(|l| l.contains("Read Shape Up"))
             .expect("project-less row renders");
         let meta = lines[idx + 1].trim();
-        assert_eq!(meta, "reading", "only the present segment renders, bare");
+        assert_eq!(meta, "9  ·  reading", "id then the only present segment");
         assert!(!meta.contains('—'), "absent due leaves no dash");
-        assert!(!meta.contains('·'), "no separator without a due date");
+        assert_eq!(
+            meta.matches('·').count(),
+            1,
+            "one separator joins id and project"
+        );
     }
 
     #[test]

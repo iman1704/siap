@@ -12,6 +12,10 @@ state. Respects `TASKDATA`/`TASKRC` so tests never touch live data.
 ## What it handles
 
 - Export fetching: `+PENDING` for open rows, `+COMPLETED` for the tail.
+- Sync helper: `sync_args()` builds the single `task sync` arg list used
+  for auto-sync after writes and on the background tick; it runs through
+  the same write runner so `TASKDATA`/`TASKRC` isolation and stderr
+  capture keep working.
 - Write runner with stderr capture for toasts, plus a per-command
   `TASKDATA`/`TASKRC` override so tests isolate without mutating env.
 - Quick-add, popup-save, and op arg builders (`task add` with an
@@ -79,6 +83,7 @@ pub fn build_annotate_args(uuid: &str, text: &str) -> Vec<String>;
 pub fn build_denotate_args(uuid: &str, text: &str) -> Vec<String>;
 pub fn export_pending() -> Result<String, String>;
 pub fn export_completed() -> Result<String, String>;
+pub fn sync_args() -> Vec<String>;
 pub fn section_uda_args() -> Vec<String>;
 pub fn ensure_section_uda() -> Result<String, String>;
 ```
@@ -118,6 +123,9 @@ pub fn ensure_section_uda() -> Result<String, String>;
   uses `denotate <text>` (exact-text remove). Used by the popup
   `annotation` row (`a` add, `D` remove, empty drafts refused).
 - `export_pending` / `export_completed` run the two JSON exports.
+- `sync_args` is the pure `["sync"]` arg list for `task sync`; callers run
+  it through `run_write` / `run_write_with_env` so sync shares the same
+  isolation and failure taxonomy (non-zero exit only) as writes.
 - `section_uda_args` is the pure `task config` arg list for registering
   `uda.siapsection.type` as string; the `src/main` bootstrap runs it through
   the env-aware write runner so tests stay isolated.

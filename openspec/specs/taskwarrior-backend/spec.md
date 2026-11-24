@@ -21,18 +21,15 @@ The system SHALL populate open rows from pending and started tasks and exclude d
 - **THEN** it renders as active and stays in open rows
 
 ### Requirement: Completed tail shows recent completions
-
-The system SHALL render the dimmed COMPLETED tail from recently completed tasks sorted by completion time descending and capped at ten, still filtered by the current view.
+The system SHALL render the dimmed COMPLETED tail from recently completed tasks sorted by completion time descending and capped at ten, still filtered by the current view, and the Today tail SHALL omit active tasks.
 
 #### Scenario: Tail is capped by recency
-
 - **WHEN** more than ten tasks match the tail filter
-- **THEN** only the ten most recently completed render
+- **THEN** only the ten most recently completed render and active tasks are omitted from the tail
 
 #### Scenario: Tail respects the current view
-
 - **WHEN** the user opens a project view
-- **THEN** the tail shows only recent completions from that project
+- **THEN** the tail shows only recent completions from that project and omits active tasks
 
 ### Requirement: Identity is stable across refreshes
 
@@ -58,52 +55,46 @@ The system SHALL derive the friendly due label and overdue and due-today markers
 - **THEN** it renders an em-dash with no marker
 
 ### Requirement: Priority defaults and urgency stay read-only
-
-The system SHALL render absent priority as L and SHALL treat urgency as a read-only computed value that refreshes from the backend.
+The system SHALL render absent priority as `L` and SHALL treat urgency as a read-only computed value that refreshes from the backend and renders inline on each row with a dim `urgency` column label above.
 
 #### Scenario: Missing priority renders P3
-
 - **WHEN** a task has no priority value
-- **THEN** the row shows L styling (renamed from `P3`)
+- **THEN** the row shows `L` styling (absent priority renders `L`)
 
 #### Scenario: Urgency refreshes after save
-
 - **WHEN** the user changes priority and saves
-- **THEN** the displayed urgency updates on the next refresh
+- **THEN** the displayed urgency updates on the next refresh and renders inline on the row under the `urgency` header label
 
 ### Requirement: Writes persist through the backend
-
-The system SHALL persist quick-add (including `depends` and recurrence), popup saves (including per-UUID `depends` add/remove and recurrence set/clear), start and stop, done, undone (`modify status:pending`), undo, single-only delete, section moves, annotation add/remove (`annotate`/`denotate`), and bulk operations to the backend store.
+The system SHALL persist quick-add (including `depends`, recurrence, and cursor-section stamp), popup saves (including per-UUID `depends` add/remove and recurrence set/clear), start and stop, done, undone (`modify status:pending`), undo, single or bulk delete of only the confirmed tasks, section moves, annotation add/remove (`annotate`/`denotate`), and bulk operations to the backend store.
 
 #### Scenario: Done persists across restart
-
 - **WHEN** the user completes a task and restarts the app
 - **THEN** the task remains completed
 
 #### Scenario: Undone persists across restart
-
 - **WHEN** the user reopens a completed task and restarts the app
 - **THEN** the task remains pending
 
 #### Scenario: Delete removes children
-
 - **WHEN** the user deletes a task that participates in `depends`
-- **THEN** only that task leaves the open list and relations resolve on refresh
+- **THEN** only that confirmed task leaves the open list and relations resolve on refresh with no cascade
 
 #### Scenario: Delete removes only the confirmed tasks
-
-- **WHEN** the user deletes a task that participates in `depends`
-- **THEN** only that task leaves the open list and relations resolve on refresh
+- **WHEN** the user deletes one task or a multi-select that participates in `depends`
+- **THEN** only those confirmed tasks leave the open list and relations resolve on refresh with no cascade
 
 #### Scenario: Recurrence persists across restart
-
 - **WHEN** the user sets `weekly` recurrence with a due date and restarts the app
 - **THEN** the task still reads `weekly` and still shows the recurrence badge
 
 #### Scenario: Annotation persists across restart
-
 - **WHEN** the user adds an annotation and restarts the app
 - **THEN** the note still renders on the task
+
+#### Scenario: Quick-add stamps the cursor section
+- **WHEN** the user commits a quick-add with the cursor on a section
+- **THEN** the write includes the cursor-section stamp and the new task appears in that section
 
 ### Requirement: Depends maps flat from export
 
@@ -130,16 +121,26 @@ The system SHALL register the section store on launch when missing without user 
 
 ### Requirement: Refresh follows launch write and manual key
 
-The system SHALL load live data on launch, reload after every successful write, and reload on the manual refresh key for external changes.
+The system SHALL load live data on launch, run `task sync` plus a reload after every successful write, run `task sync` plus a reload on a periodic background tick, and reload on the manual refresh key for external changes.
 
 #### Scenario: Manual refresh picks up external edits
 
 - **WHEN** the user presses the refresh key after editing tasks elsewhere
 - **THEN** the list reflects the external state with cursor held by stable identity
 
+#### Scenario: Write triggers sync then reload
+
+- **WHEN** the user completes a mutating action and the write succeeds
+- **THEN** the system runs `task sync` and the list reloads with cursor held by stable identity
+
+#### Scenario: Background tick syncs then reloads
+
+- **WHEN** the background tick fires while the app is idle
+- **THEN** the system runs `task sync` and the list reloads with cursor held by stable identity
+
 ### Requirement: Failures toast and preserve state
 
-The system SHALL define a failed backend command by non-zero process exit status only, report it in the toast with the trimmed `stderr` (falling back to trimmed `stdout`), and keep the existing list, selection, and cursor unchanged. Taskwarrior validation text printed with exit status 0 SHALL be treated as success.
+The system SHALL define a failed backend command by non-zero process exit status only, report it in the toast with the trimmed `stderr` (falling back to trimmed `stdout`), and keep the existing list, selection, and cursor unchanged. A failed `task sync` SHALL NOT discard a successful local write: the list still reloads from the local export, the toast reports the sync failure, and the header shows the sync-failed state. Taskwarrior validation text printed with exit status 0 SHALL be treated as success.
 
 #### Scenario: Failed write keeps the list
 
@@ -151,17 +152,19 @@ The system SHALL define a failed backend command by non-zero process exit status
 - **WHEN** a write command exits zero even with warning-like text on stdout or stderr
 - **THEN** the write counts as successful and the list refreshes from the backend
 
-### Requirement: Undo reverts the last backend change
+#### Scenario: Failed sync keeps the local write
 
-The system SHALL revert the most recent backend mutation on `u` (or `Ctrl+z`) via the backend `undo` command, then re-export and hold the cursor by stable identity. A failed undo SHALL toast and preserve the list.
+- **WHEN** a write succeeds but `task sync` exits non-zero
+- **THEN** the list still reloads from the local export, the toast reports the sync failure, and the header shows the sync-failed state
+
+### Requirement: Undo reverts the last backend change
+The system SHALL revert the most recent backend mutation on `u` (or `Ctrl+z`) via the backend `undo` command, then re-export and park the cursor on the first task. A failed undo SHALL toast and preserve the list.
 
 #### Scenario: Undo after done
-
 - **WHEN** the user completes a task then presses `u`
-- **THEN** the task returns to pending
+- **THEN** the task returns to pending, the list re-exports, and the cursor parks on the first task
 
 #### Scenario: Failed undo preserves state
-
 - **WHEN** the backend undo command fails
 - **THEN** the toast explains the failure and no rows change
 

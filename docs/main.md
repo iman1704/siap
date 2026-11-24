@@ -161,14 +161,22 @@ structure.
   template and the earlier/later pending occurrences: earlier ones are
   detached with `task <uuid> edit`, the template and later ones are deleted
   with `rc.recurrence.confirmation=no`, and the edited task is detached
-  last. Every successful write re-exports and holds the cursor by `uuid`;
-  failures toast and preserve list, selection, and cursor.
+  last. Every successful write runs `task sync` (`backend::sync_args`,
+  same env-aware runner) then re-exports and holds the cursor by `uuid`
+  (write → sync → re-export in `App::backend_commit`); a failed sync still
+  re-exports, keeps the local write, toasts `<ok> · sync failed: <err>`,
+  and marks the header `sync failed`. Failures toast and preserve list,
+  selection, and cursor.
 
 ## What it does not handle
 
 - No mouse input or scrollbar; the task rows scroll, but there is no thumb.
-- No background sync daemon or file watcher; refresh is launch, after-write,
-  and the manual `r` key.
+- No background sync daemon thread or file watcher; refresh is launch,
+  after-write (write → sync → re-export), the manual `r` key, plus a
+  periodic in-loop tick: every `SIAP_SYNC_INTERVAL` seconds (default 60s,
+  `0` disables) with no key pending the loop runs `task sync` + re-export
+  (`should_sync_tick` / `App::auto_sync_due` / `auto_sync_tick`) and the
+  write path resets the timer.
 - No `status` editing; that field stays read-only.
 - No configurable theme or keymap (the palette is fixed).
 - No project management screens beyond opening a project tab; project
@@ -183,7 +191,7 @@ structure.
 - `serde_json` — parse `task export` JSON in mapping and backend tests.
 - `nucleo-matcher` — fuzzy Search matching.
 - `backend` (`src/backend.rs`) — `task` subprocess (`export_pending`,
-  `export_completed`, `run_write` with stderr capture, `ensure_section_uda`).
+  `export_completed`, `sync_args` for auto-sync, `run_write` with stderr capture, `ensure_section_uda`).
 - `std::io`, `std::time` — terminal setup, event loop, toast expiry.
 - `std::collections` — `HashSet` for multi-select, `HashMap` for project
   colors.

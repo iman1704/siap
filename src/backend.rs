@@ -81,6 +81,11 @@ pub fn completed_args() -> Vec<String> {
     vec!["+COMPLETED".into(), "export".into()]
 }
 
+/// Args for `task sync`. Pure for testing without live data.
+pub fn sync_args() -> Vec<String> {
+    vec!["sync".into()]
+}
+
 /// Export open tasks (`+PENDING`) as JSON. `deleted` is never fetched.
 pub fn export_pending() -> Result<String, String> {
     let args = pending_args();
@@ -423,6 +428,11 @@ mod tests {
                 "deleted never fetched"
             );
         }
+    }
+
+    #[test]
+    fn sync_args_is_single_sync() {
+        assert_eq!(sync_args(), vec!["sync".to_string()]);
     }
 
     #[test]

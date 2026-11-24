@@ -33,6 +33,11 @@ brew upgrade iman1704/tap/siap
 brew uninstall siap
 ```
 
+## Roadmap
+- [ ] Sync
+- [ ] Color themes
+- [ ] Custom hotkeys
+
 ## License
 
 MIT
