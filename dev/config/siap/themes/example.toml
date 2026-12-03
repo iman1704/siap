@@ -1,0 +1,19 @@
+# Tokyo Night reference — local dev copy of the built-in defaults.
+# Copy to a new file in this folder to try custom colours,
+# then point siap.toml `theme` (or SIAP_THEME) at the new name.
+background = "#0a0f1e"
+panel = "#0d1424"
+line = "#1e2742"
+tint = "#16213c"
+ink = "#a8b6d4"
+bright = "#d6e2ff"
+ink2 = "#8a9abf"
+dim = "#3a4a6d"
+blue = "#3da9ff"
+cyan = "#5ac8ff"
+mint = "#5cffc6"
+red = "#ff5c6c"
+yellow = "#ffcc66"
+orange = "#ffbd5e"
+magenta = "#ff7a9e"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]

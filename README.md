@@ -21,6 +21,21 @@ This taps `iman1704/homebrew-tap` and installs the `siap` binary.
 siap
 ```
 
+## Local dev run (isolated config + task DB)
+
+Keeps custom `siap.toml`/themes and test tasks inside `./dev/`,
+away from `~/.config/siap` and `~/.task`:
+
+```sh
+./dev/run.sh
+```
+
+- Config: `dev/config/siap/siap.toml`, themes in `dev/config/siap/themes/`
+  (starts with `example.toml`, the Tokyo Night defaults).
+- Task DB: `dev/data/` with a generated `dev/taskrc`
+  (`XDG_CONFIG_HOME`, `TASKDATA`, and `TASKRC` are set by the script).
+- `SIAP_THEME` still overrides `siap.toml` when set.
+
 ## Upgrade
 
 ```sh

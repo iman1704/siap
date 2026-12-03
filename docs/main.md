@@ -178,7 +178,10 @@ structure.
   (`should_sync_tick` / `App::auto_sync_due` / `auto_sync_tick`) and the
   write path resets the timer.
 - No `status` editing; that field stays read-only.
-- No configurable theme or keymap (the palette is fixed).
+- No configurable keymap. The palette is configurable (see `docs/theme.md`):
+  themes live in `~/.config/siap/themes/<name>.toml` (`$XDG_CONFIG_HOME` honored),
+  selected via `SIAP_THEME` then the `theme` key in `~/.config/siap/siap.toml`,
+  else the built-in Tokyo Night; missing or broken themes fall back with a toast.
 - No project management screens beyond opening a project tab; project
   renames and deletions live in taskwarrior.
 
@@ -192,6 +195,8 @@ structure.
 - `nucleo-matcher` — fuzzy Search matching.
 - `backend` (`src/backend.rs`) — `task` subprocess (`export_pending`,
   `export_completed`, `sync_args` for auto-sync, `run_write` with stderr capture, `ensure_section_uda`).
+- `theme` (`src/theme.rs`) — palette loading/selection (`themes/<name>.toml`,
+  `SIAP_THEME` → `siap.toml` → built-in, `(Theme, Option<warning>)` fallback).
 - `std::io`, `std::time` — terminal setup, event loop, toast expiry.
 - `std::collections` — `HashSet` for multi-select, `HashMap` for project
   colors.

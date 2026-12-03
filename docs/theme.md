@@ -1,0 +1,116 @@
+# `theme`
+
+Source: `src/theme.rs`
+
+## Purpose
+
+Owns the color palette behind the TUI. The built-in Tokyo Night palette is
+the default; users override it with one `themes/<name>.toml` file selected
+via `siap.toml` or the `SIAP_THEME` environment variable. Any load failure
+falls back to the built-in palette with a one-line toast warning.
+
+## What it handles
+
+- Holds the 15 fixed palette roles (`background`, `panel`, `line`, `tint`,
+  `ink`, `bright`, `ink2`, `dim`, `blue`, `cyan`, `mint`, `red`, `yellow`,
+  `orange`, `magenta`) plus the 6-slot `project_palette` order as a runtime
+  `Theme` struct (`Theme::tokyo_night()` is the single source of defaults).
+- Strict `#rrggbb` hex parsing (leading `#` required, case-insensitive).
+- Dependency-free parsing of the tiny TOML subset themes need
+  (`key = "value"` plus a string array for `project_palette`); unknown keys,
+  missing roles, malformed hex, or a bad `project_palette` reject the whole
+  file so typos never silently half-apply.
+- Selection order `SIAP_THEME` (trimmed, non-empty) → `siap.toml: theme` →
+  built-in; the config dir is `$XDG_CONFIG_HOME/siap/` else
+  `~/.config/siap/`, with themes at `<base>/themes/<name>.toml`.
+- Returns `(Theme, Option<warning>)` so `App` can seed its toast queue at
+  startup without changing toast rendering.
+
+## What it does not handle
+
+- No rendering or widget code. Render paths in `src/main.rs` read from the
+  `Theme` owned by `App`.
+- No live reload or in-app picker; restart to switch themes.
+- No per-view, per-project, or custom roles beyond the fixed 15 plus order.
+- No validation CLI; unknown `siap.toml` keys are ignored.
+
+## Dependencies
+
+- `ratatui` — `Color::Rgb` values stored on `Theme`.
+- `std::fs` — read `siap.toml` and theme files.
+- `std::env` — `SIAP_THEME`, `XDG_CONFIG_HOME`, `HOME`.
+- `std::path` — config/theme path joins.
+- `std::collections` — `HashMap`/`HashSet` during strict validation.
+
+## Public API
+
+```rust
+pub struct Theme {
+    pub background: Color,
+    pub panel: Color,
+    pub line: Color,
+    pub tint: Color,
+    pub ink: Color,
+    pub bright: Color,
+    pub ink2: Color,
+    pub dim: Color,
+    pub blue: Color,
+    pub cyan: Color,
+    pub mint: Color,
+    pub red: Color,
+    pub yellow: Color,
+    pub orange: Color,
+    pub magenta: Color,
+    pub project_palette: [Color; 6],
+}
+
+pub fn parse_hex(s: &str) -> Result<Color, String>;
+pub fn load_from_str(text: &str, theme_name: &str) -> Result<Theme, String>;
+pub fn config_dir() -> Option<PathBuf>;
+pub fn theme_file_path(base: &Path, name: &str) -> PathBuf;
+pub fn selected_name(env_val: Option<&str>, base: &Path) -> Option<String>;
+pub fn load_theme(base: &Path, name_opt: Option<&str>) -> (Theme, Option<String>);
+pub fn load() -> (Theme, Option<String>);
+
+pub const EXAMPLE_THEME_TOML: &str;
+```
+
+- `Theme::tokyo_night()` returns the built-in defaults; `theme.role(name)`
+  looks up one role by its file key.
+- `parse_hex` accepts only `#rrggbb`.
+- `load_from_str` parses and strictly validates one theme file.
+- `config_dir` honors `XDG_CONFIG_HOME`, else `~/.config/siap/`.
+- `selected_name` implements the `SIAP_THEME` → `siap.toml` → built-in order.
+- `load_theme` maps a resolved name to its file and falls back with a warning;
+  `load` does the same from the live environment.
+- `EXAMPLE_THEME_TOML` is the reference file below; a unit test asserts it
+  parses to `Theme::tokyo_night()` so docs never drift.
+
+## Example
+
+```toml
+# ~/.config/siap/themes/tokyo-storm.toml (Tokyo Night reference)
+background = "#0a0f1e"
+panel = "#0d1424"
+line = "#1e2742"
+tint = "#16213c"
+ink = "#a8b6d4"
+bright = "#d6e2ff"
+ink2 = "#8a9abf"
+dim = "#3a4a6d"
+blue = "#3da9ff"
+cyan = "#5ac8ff"
+mint = "#5cffc6"
+red = "#ff5c6c"
+yellow = "#ffcc66"
+orange = "#ffbd5e"
+magenta = "#ff7a9e"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]
+```
+
+```rust
+let (theme, warning) = theme::load();
+if let Some(w) = warning {
+    app.set_toast(w);
+}
+```

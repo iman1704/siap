@@ -21,6 +21,7 @@
 
 #[allow(dead_code)]
 mod backend;
+mod theme;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -51,69 +52,43 @@ use ratatui::{
 };
 
 // ---------------------------------------------------------------------------
-// theme — Tokyo Night // WOPR (WarGames Edition)
+// theme — Tokyo Night // WOPR (WarGames Edition), overridable at launch
 // ---------------------------------------------------------------------------
+// The palette lives in `theme::Theme` (see `src/theme.rs` + `docs/theme.md`).
+// `App` owns one `Theme` loaded from `themes/<name>.toml`; render paths read
+// `app.theme.*` (or a `&Theme` param) — there are no color consts anymore.
 
-/// `#0a0f1e` Editor Background (Night)
-const BG: Color = Color::Rgb(10, 15, 30);
-/// `#0d1424` Slightly lifted panel/footer surface.
-const PANEL: Color = Color::Rgb(13, 20, 36);
-/// `#16213c` Selection tint for the cursor row, focused input, and inspector.
-const TINT: Color = Color::Rgb(22, 33, 60);
-/// `#1e2742` Hairline borders and rules.
-const LINE: Color = Color::Rgb(30, 39, 66);
-/// `#a8b6d4` Editor Foreground — primary text
-const INK: Color = Color::Rgb(168, 182, 212);
-/// `#d6e2ff` Variables — bright text (cursor row, titles)
-const BRIGHT: Color = Color::Rgb(214, 226, 255);
-/// `#8a9abf` Markdown Text — secondary text
-const INK2: Color = Color::Rgb(138, 154, 191);
-/// `#3a4a6d` Comments — dividers, faint labels
-const DIM: Color = Color::Rgb(58, 74, 109);
-/// `#3da9ff` Terminal Blue — cursor bar, focus, links
-const BLUE: Color = Color::Rgb(61, 169, 255);
-/// `#5ac8ff` Terminal Cyan — tags, headings
-const CYAN: Color = Color::Rgb(90, 200, 255);
-/// `#5cffc6` Terminal Green — active marker
-const MINT: Color = Color::Rgb(92, 255, 198);
-/// `#ff5c6c` Terminal Red — H, overdue, destructive
-const RED: Color = Color::Rgb(255, 92, 108);
-/// `#ffcc66` Terminal Yellow — M, due-today
-const YELLOW: Color = Color::Rgb(255, 204, 102);
-/// `#ffbd5e` Number constants — urgency value
-const ORANGE: Color = Color::Rgb(255, 189, 94);
-/// `#ff7a9e` Terminal Magenta — blocked, VISUAL mode
-const MAGENTA: Color = Color::Rgb(255, 122, 158);
-
-/// Palette accents available for projects (danger red is excluded).
-const PROJECT_PALETTE: [Color; 6] = [BLUE, MINT, YELLOW, MAGENTA, CYAN, ORANGE];
+use theme::Theme;
 
 /// Stable preferred palette slot for a project name (FNV-1a over bytes).
+/// Slots index the theme's 6-entry project palette.
 fn project_preferred_slot(name: &str) -> usize {
     let mut hash: u64 = 14695981039346656037;
     for b in name.bytes() {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(1099511628211);
     }
-    (hash % PROJECT_PALETTE.len() as u64) as usize
+    (hash % theme::PROJECT_SLOTS as u64) as usize
 }
 
 /// Assign each sorted project a distinct palette color. The preferred slot
 /// comes from a stable hash; collisions walk forward to the next free slot
 /// in sorted order so the current set is unique and stable across refreshes.
-fn build_project_colors(projects: &[String]) -> HashMap<String, Color> {
+/// Colors follow the active theme's palette order.
+fn build_project_colors(projects: &[String], theme: &Theme) -> HashMap<String, Color> {
+    let palette = theme.project_palette;
     let mut out = HashMap::new();
-    let mut used = [false; 6];
+    let mut used = [false; theme::PROJECT_SLOTS];
     for name in projects {
         let mut slot = project_preferred_slot(name);
-        for _ in 0..PROJECT_PALETTE.len() {
+        for _ in 0..palette.len() {
             if !used[slot] {
                 break;
             }
-            slot = (slot + 1) % PROJECT_PALETTE.len();
+            slot = (slot + 1) % palette.len();
         }
         used[slot] = true;
-        out.insert(name.clone(), PROJECT_PALETTE[slot]);
+        out.insert(name.clone(), palette[slot]);
     }
     out
 }
@@ -126,11 +101,11 @@ fn prio_label(p: char) -> &'static str {
     }
 }
 
-fn prio_color(label: &str) -> Color {
+fn prio_color(label: &str, theme: &Theme) -> Color {
     match label {
-        "H" => RED,
-        "M" => YELLOW,
-        _ => DIM,
+        "H" => theme.red,
+        "M" => theme.yellow,
+        _ => theme.dim,
     }
 }
 
@@ -1778,6 +1753,9 @@ struct UndoState {
 
 struct App {
     view: View,
+    /// Active palette. Loaded once at startup from `themes/<name>.toml`
+    /// (`SIAP_THEME` → `siap.toml` → built-in); every render path reads it.
+    theme: Theme,
     /// Derived cache: unique non-empty task projects, sorted A–Z.
     projects: Vec<String>,
     /// Deterministic color per cached project, shared by rows, chips, and the inspector.
@@ -1846,8 +1824,11 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        // Resolve the palette first; a bad theme falls back with a warning.
+        let (theme, theme_warning) = theme::load();
         let mut app = Self {
             view: View::Inbox,
+            theme,
             projects: Vec::new(),
             project_colors: HashMap::new(),
             tasks: mock_tasks(),
@@ -1887,6 +1868,9 @@ impl App {
         app.sync_projects();
         app.sync_sections();
         app.cursor_to_first_task();
+        if let Some(warning) = theme_warning {
+            app.set_toast(warning);
+        }
         app
     }
 
@@ -1897,7 +1881,7 @@ impl App {
         if let Some(c) = self.project_colors.get(name) {
             return *c;
         }
-        PROJECT_PALETTE[project_preferred_slot(name)]
+        self.theme.project_palette[project_preferred_slot(name)]
     }
 
     /// Set a toast with a timestamp so it auto-clears after ~2.5s.
@@ -2892,7 +2876,7 @@ impl App {
         names.sort();
         names.dedup();
         self.projects = names;
-        self.project_colors = build_project_colors(&self.projects);
+        self.project_colors = build_project_colors(&self.projects, &self.theme);
         if let View::Project(p) = &self.view {
             if !self.projects.iter().any(|x| x == p) {
                 self.view = View::All;
@@ -4143,6 +4127,10 @@ fn print_help() {
     println!("           Enter apply+save · esc close (VIEW) / discard field (EDIT) · d done");
     println!();
     println!("Env: SIAP_SYNC_INTERVAL idle auto-sync seconds (default 60, 0 disables).");
+    println!("Env: SIAP_THEME theme name from the themes directory (overrides siap.toml).");
+    println!("Themes: $XDG_CONFIG_HOME/siap/themes/<name>.toml (else ~/.config/siap/themes/);");
+    println!("     selected via SIAP_THEME or siap.toml `theme`; missing/broken themes");
+    println!("     fall back to Tokyo Night with a toast warning.");
 }
 
 // ---------------------------------------------------------------------------
@@ -5390,16 +5378,16 @@ fn urgency_label(urgency: f32) -> String {
 }
 
 /// Colored due span when a task carries a real due label.
-fn due_span(task: &Task) -> Option<Span<'static>> {
+fn due_span(task: &Task, theme: &Theme) -> Option<Span<'static>> {
     if task.due.is_empty() || task.due == "—" {
         return None;
     }
     let due_color = if is_overdue(task) {
-        RED
+        theme.red
     } else if is_due_today(task) {
-        YELLOW
+        theme.yellow
     } else {
-        INK2
+        theme.ink2
     };
     Some(Span::styled(
         task.due.clone(),
@@ -5414,17 +5402,18 @@ fn due_span(task: &Task) -> Option<Span<'static>> {
 /// only between present segments. Blocked tasks show `blocked by <ids>`
 /// with the short display IDs of their open blockers.
 fn task_meta_spans(task: &Task, app: &App, hide_project: bool) -> Vec<Span<'static>> {
+    let theme = &app.theme;
     let mut spans: Vec<Span<'static>> = vec![Span::styled(
         task_id_display(task),
-        Style::default().fg(DIM),
+        Style::default().fg(theme.dim),
     )];
-    if let Some(due) = due_span(task) {
-        spans.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+    if let Some(due) = due_span(task, theme) {
+        spans.push(Span::styled("  ·  ", Style::default().fg(theme.dim)));
         spans.push(due);
     }
     if !hide_project && !task.project.is_empty() {
         if !spans.is_empty() {
-            spans.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+            spans.push(Span::styled("  ·  ", Style::default().fg(theme.dim)));
         }
         spans.push(Span::styled(
             task.project.clone(),
@@ -5434,17 +5423,17 @@ fn task_meta_spans(task: &Task, app: &App, hide_project: bool) -> Vec<Span<'stat
     let tags = task_tags_text(task);
     if !tags.is_empty() {
         if !spans.is_empty() {
-            spans.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+            spans.push(Span::styled("  ·  ", Style::default().fg(theme.dim)));
         }
-        spans.push(Span::styled(tags, Style::default().fg(CYAN)));
+        spans.push(Span::styled(tags, Style::default().fg(theme.cyan)));
     }
     if is_recurring(task) {
         if !spans.is_empty() {
-            spans.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+            spans.push(Span::styled("  ·  ", Style::default().fg(theme.dim)));
         }
         spans.push(Span::styled(
             task.recur.trim().to_string(),
-            Style::default().fg(BLUE),
+            Style::default().fg(theme.blue),
         ));
     }
     let mut blockers: Vec<String> = app
@@ -5455,11 +5444,11 @@ fn task_meta_spans(task: &Task, app: &App, hide_project: bool) -> Vec<Span<'stat
     blockers.sort();
     if !blockers.is_empty() {
         if !spans.is_empty() {
-            spans.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+            spans.push(Span::styled("  ·  ", Style::default().fg(theme.dim)));
         }
         spans.push(Span::styled(
             format!("blocked by {}", blockers.join(",")),
-            Style::default().fg(RED),
+            Style::default().fg(theme.red),
         ));
     }
     spans
@@ -5471,8 +5460,8 @@ fn task_meta_spans(task: &Task, app: &App, hide_project: bool) -> Vec<Span<'stat
 /// padded so the due column starts at the same cell on every row.
 /// The description shrinks with `…` so due stays visible;
 /// the whole row never exceeds `width` and never wraps.
-fn rel_row(rel: &Task, width: usize, rel_id_width: usize) -> Line<'static> {
-    let due = due_span(rel);
+fn rel_row(rel: &Task, width: usize, rel_id_width: usize, theme: &Theme) -> Line<'static> {
+    let due = due_span(rel, theme);
     let due_w = due.as_ref().map(Span::width).unwrap_or(0);
     // Leading blank + right-aligned ID + two spaces before the description.
     let prefix_w = 1 + rel_id_width + 2;
@@ -5484,16 +5473,16 @@ fn rel_row(rel: &Task, width: usize, rel_id_width: usize) -> Line<'static> {
         Span::raw(" "),
         Span::styled(
             format!("{:>width$}", task_id_display(rel), width = rel_id_width),
-            Style::default().fg(DIM),
+            Style::default().fg(theme.dim),
         ),
         Span::raw("  "),
-        Span::styled(desc, Style::default().fg(INK2)),
+        Span::styled(desc, Style::default().fg(theme.ink2)),
     ];
     if let Some(d) = due {
         if pad > 0 {
             spans.push(Span::raw(" ".repeat(pad)));
         }
-        spans.push(Span::styled("  ·  ", Style::default().fg(DIM)));
+        spans.push(Span::styled("  ·  ", Style::default().fg(theme.dim)));
         spans.push(d);
     }
     Line::from(spans)
@@ -5501,11 +5490,11 @@ fn rel_row(rel: &Task, width: usize, rel_id_width: usize) -> Line<'static> {
 
 /// Left accent for the row: the cursor wins, a multi-selected row uses the
 /// softer bar, and unselected rows keep the cell blank for alignment.
-fn row_bar(cursor: bool, selected: bool) -> Span<'static> {
+fn row_bar(cursor: bool, selected: bool, theme: &Theme) -> Span<'static> {
     if cursor {
-        Span::styled("▎", Style::default().fg(CYAN))
+        Span::styled("▎", Style::default().fg(theme.cyan))
     } else if selected {
-        Span::styled("▌", Style::default().fg(BLUE))
+        Span::styled("▌", Style::default().fg(theme.blue))
     } else {
         Span::raw(" ")
     }
@@ -5521,6 +5510,7 @@ fn task_row(
     selected: bool,
     hide_project: bool,
 ) -> Vec<Line<'static>> {
+    let theme = &app.theme;
     let priority = prio_label(task.prio);
     // Left-hugging prefix: bar · priority dot · start · space.
     // `● desc`: the description starts at a fixed column for every row.
@@ -5533,18 +5523,18 @@ fn task_row(
     let desc = fit(&task.desc, desc_w.max(1));
     let desc_width = text_width(&desc);
     let desc_color = if cursor {
-        BRIGHT
+        theme.bright
     } else if blocked {
-        DIM
+        theme.dim
     } else {
-        INK
+        theme.ink
     };
     let mut first = vec![
-        row_bar(cursor, selected),
-        Span::styled("●", Style::default().fg(prio_color(priority))),
+        row_bar(cursor, selected, theme),
+        Span::styled("●", Style::default().fg(prio_color(priority, theme))),
         Span::styled(
             if task.active { "◉" } else { " " },
-            Style::default().fg(MINT),
+            Style::default().fg(theme.mint),
         ),
         Span::raw(" "),
         Span::styled(
@@ -5560,7 +5550,7 @@ fn task_row(
     first.push(Span::raw(" ".repeat(width.saturating_sub(used))));
     first.push(Span::styled(
         urgency,
-        Style::default().fg(if cursor { CYAN } else { DIM }),
+        Style::default().fg(if cursor { theme.cyan } else { theme.dim }),
     ));
     // Second line sits under the description column: the full prefix
     // width of spaces, then metadata with no leading separator.
@@ -5570,18 +5560,24 @@ fn task_row(
 }
 
 /// Dimmed completed row: check + struck-through description.
-fn completed_row(task: &Task, width: usize, cursor: bool, selected: bool) -> Line<'static> {
+fn completed_row(
+    task: &Task,
+    width: usize,
+    cursor: bool,
+    selected: bool,
+    theme: &Theme,
+) -> Line<'static> {
     // bar · check · two spaces, matching the open-row description column.
     let prefix_w = 4;
     let desc_w = width.saturating_sub(prefix_w).max(1);
     Line::from(vec![
-        row_bar(cursor, selected),
-        Span::styled("✓", Style::default().fg(LINE)),
+        row_bar(cursor, selected, theme),
+        Span::styled("✓", Style::default().fg(theme.line)),
         Span::raw("  "),
         Span::styled(
             fit(&task.desc, desc_w),
             Style::default()
-                .fg(if cursor { INK2 } else { DIM })
+                .fg(if cursor { theme.ink2 } else { theme.dim })
                 .add_modifier(Modifier::CROSSED_OUT),
         ),
     ])
@@ -5694,7 +5690,10 @@ fn rule_line(width: usize, color: Color) -> Line<'static> {
 
 fn render(f: &mut ratatui::Frame, app: &App) {
     let area = f.area();
-    f.render_widget(Block::default().style(Style::default().bg(BG)), area);
+    f.render_widget(
+        Block::default().style(Style::default().bg(app.theme.background)),
+        area,
+    );
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -5739,7 +5738,7 @@ fn render(f: &mut ratatui::Frame, app: &App) {
         }
     }
     if app.show_help {
-        render_help(f, area);
+        render_help(f, area, &app.theme);
     }
 }
 
@@ -5754,19 +5753,19 @@ impl HeaderTab {
         text_width(&self.label) + self.count.to_string().chars().count() + 3
     }
 
-    fn spans(&self) -> Vec<Span<'static>> {
+    fn spans(&self, theme: &Theme) -> Vec<Span<'static>> {
         if self.active {
             vec![Span::styled(
                 format!(" {} {} ", self.label, self.count),
                 Style::default()
-                    .fg(CYAN)
-                    .bg(TINT)
+                    .fg(theme.cyan)
+                    .bg(theme.tint)
                     .add_modifier(Modifier::BOLD),
             )]
         } else {
             vec![
-                Span::styled(format!(" {} ", self.label), Style::default().fg(INK2)),
-                Span::styled(format!("{} ", self.count), Style::default().fg(DIM)),
+                Span::styled(format!(" {} ", self.label), Style::default().fg(theme.ink2)),
+                Span::styled(format!("{} ", self.count), Style::default().fg(theme.dim)),
             ]
         }
     }
@@ -5827,11 +5826,15 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Some(_) => "sync failed".to_string(),
         None => "not synced".to_string(),
     };
-    let sync_color = if app.sync_ok { DIM } else { YELLOW };
+    let sync_color = if app.sync_ok {
+        app.theme.dim
+    } else {
+        app.theme.yellow
+    };
     let stats: Vec<(String, Color)> = vec![
-        (format!("{open} open"), INK),
-        (format!("{due} due"), CYAN),
-        (format!("{active} active"), DIM),
+        (format!("{open} open"), app.theme.ink),
+        (format!("{due} due"), app.theme.cyan),
+        (format!("{active} active"), app.theme.dim),
         (sync, sync_color),
     ];
     let mut right: Vec<Span<'static>> = Vec::new();
@@ -5842,7 +5845,7 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
             break;
         }
         if !right.is_empty() {
-            right.push(Span::styled(" · ", Style::default().fg(DIM)));
+            right.push(Span::styled(" · ", Style::default().fg(app.theme.dim)));
         }
         right.push(Span::styled(text.clone(), Style::default().fg(*color)));
     }
@@ -5854,8 +5857,8 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
         left.push(Span::styled(
             format!(" SEARCH {n} "),
             Style::default()
-                .fg(CYAN)
-                .bg(TINT)
+                .fg(app.theme.cyan)
+                .bg(app.theme.tint)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -5865,10 +5868,10 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     // Inbox, Today, All stay pinned; only project tabs scroll.
     if fixed_w + projects_w + 4 <= budget {
         for tab in fixed {
-            left.extend(tab.spans());
+            left.extend(tab.spans(&app.theme));
         }
         for tab in projects {
-            left.extend(tab.spans());
+            left.extend(tab.spans(&app.theme));
         }
     } else {
         let mut proj_budget = budget;
@@ -5877,7 +5880,7 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 break;
             }
             proj_budget -= tab.width();
-            left.extend(tab.spans());
+            left.extend(tab.spans(&app.theme));
         }
         if !projects.is_empty() {
             // Window follows the active project; `‹`/`›` mark hidden ones.
@@ -5896,23 +5899,25 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 start -= 1;
             }
             if start > 0 {
-                left.push(Span::styled("‹ ", Style::default().fg(DIM)));
+                left.push(Span::styled("‹ ", Style::default().fg(app.theme.dim)));
             }
             for tab in &projects[start..end] {
-                left.extend(tab.spans());
+                left.extend(tab.spans(&app.theme));
             }
             if end < projects.len() {
-                left.push(Span::styled(" ›", Style::default().fg(DIM)));
+                left.push(Span::styled(" ›", Style::default().fg(app.theme.dim)));
             }
         }
     }
 
     f.render_widget(
-        Paragraph::new(join_right(left, right, width)).style(Style::default().bg(BG)),
+        Paragraph::new(join_right(left, right, width))
+            .style(Style::default().bg(app.theme.background)),
         Rect::new(area.x, area.y, area.width, 1),
     );
     f.render_widget(
-        Paragraph::new(rule_line(width, LINE)).style(Style::default().bg(BG)),
+        Paragraph::new(rule_line(width, app.theme.line))
+            .style(Style::default().bg(app.theme.background)),
         Rect::new(area.x, area.y + 1, area.width, 1),
     );
 }
@@ -5922,13 +5927,14 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
 fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let width = area.width as usize;
     f.render_widget(
-        Paragraph::new(rule_line(width, LINE)).style(Style::default().bg(BG)),
+        Paragraph::new(rule_line(width, app.theme.line))
+            .style(Style::default().bg(app.theme.background)),
         Rect::new(area.x, area.y, area.width, 1),
     );
 
     let mut spans = vec![Span::raw(" ")];
 
-    let mut hint_color = DIM;
+    let mut hint_color = app.theme.dim;
     let position = app
         .cursor_id()
         .and_then(|id| {
@@ -5953,16 +5959,16 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let hint = if let Some(visible_hint) = section_visible.as_ref().map(|(h, _)| h.clone()) {
         visible_hint
     } else if app.confirm_delete.is_some() {
-        hint_color = RED;
+        hint_color = app.theme.red;
         "Delete? y yes · n no".to_string()
     } else if !app.selected.is_empty() {
-        hint_color = YELLOW;
+        hint_color = app.theme.yellow;
         format!(
             "{} selected · D delete · m move · t tags · d done",
             app.selected.len()
         )
     } else if !app.toast.is_empty() {
-        hint_color = MINT;
+        hint_color = app.theme.mint;
         app.toast.clone()
     } else if let Some(p) = &app.popup {
         match p.mode {
@@ -6046,9 +6052,13 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
         spans.push(Span::styled(hint, Style::default().fg(hint_color)));
     }
 
-    let right = vec![Span::styled(position.clone(), Style::default().fg(DIM))];
+    let right = vec![Span::styled(
+        position.clone(),
+        Style::default().fg(app.theme.dim),
+    )];
     f.render_widget(
-        Paragraph::new(join_right(spans, right, width)).style(Style::default().bg(BG)),
+        Paragraph::new(join_right(spans, right, width))
+            .style(Style::default().bg(app.theme.background)),
         Rect::new(area.x, area.y + 1, area.width, 1),
     );
     if let Some(p) = &app.section_prompt {
@@ -6063,39 +6073,43 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
 /// picker list. Description keeps immediate focus; trigger chars jump to a
 /// picker, and only the focused picker's hints render.
 fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<(usize, usize)> {
-    // Shared rounded boundary: LINE corners/rules, black fill. Both the
+    // Shared rounded boundary: line-color corners/rules, black fill. Both the
     // collapsed capture row and the expanded input mode live inside it.
     let inner_w = width.saturating_sub(2);
     let corners = |l: &'static str, r: &'static str| {
         Line::from(vec![
-            Span::styled(l.to_string(), Style::default().fg(LINE)),
-            Span::styled("─".repeat(inner_w), Style::default().fg(LINE)),
-            Span::styled(r.to_string(), Style::default().fg(LINE)),
+            Span::styled(l.to_string(), Style::default().fg(app.theme.line)),
+            Span::styled("─".repeat(inner_w), Style::default().fg(app.theme.line)),
+            Span::styled(r.to_string(), Style::default().fg(app.theme.line)),
         ])
     };
     if !app.add_mode {
-        // Outlined capture box with no fill: the LINE boundary carries
+        // Outlined capture box with no fill: the line-color boundary carries
         // the shape, the background stays black like the list.
-        items.push(ListItem::new(corners("╭", "╮")).style(Style::default().bg(BG)));
+        items.push(
+            ListItem::new(corners("╭", "╮")).style(Style::default().bg(app.theme.background)),
+        );
         let left = vec![
-            Span::styled("+ ", Style::default().fg(CYAN)),
-            Span::styled("Add a task…", Style::default().fg(DIM)),
+            Span::styled("+ ", Style::default().fg(app.theme.cyan)),
+            Span::styled("Add a task…", Style::default().fg(app.theme.dim)),
         ];
-        let right = vec![Span::styled("new · a", Style::default().fg(DIM))];
+        let right = vec![Span::styled("new · a", Style::default().fg(app.theme.dim))];
         let gap = inner_w.saturating_sub(spans_width(&left) + spans_width(&right));
-        let mut row = vec![Span::styled("│", Style::default().fg(LINE))];
+        let mut row = vec![Span::styled("│", Style::default().fg(app.theme.line))];
         row.extend(left);
         row.push(Span::raw(" ".repeat(gap)));
         row.extend(right);
-        row.push(Span::styled("│", Style::default().fg(LINE)));
-        items.push(ListItem::new(Line::from(row)).style(Style::default().bg(BG)));
-        items.push(ListItem::new(corners("╰", "╯")).style(Style::default().bg(BG)));
+        row.push(Span::styled("│", Style::default().fg(app.theme.line)));
+        items.push(ListItem::new(Line::from(row)).style(Style::default().bg(app.theme.background)));
+        items.push(
+            ListItem::new(corners("╰", "╯")).style(Style::default().bg(app.theme.background)),
+        );
         return None;
     }
     let d = &app.add;
     let on = |f: AddFocus| d.focus == f;
     // Content rows are collected first, then framed in the shared rounded
-    // boundary: black fill everywhere, TINT only on the focused row.
+    // boundary: black fill everywhere, tint only on the focused row.
     let mut body: Vec<(Vec<Span<'static>>, Style)> = Vec::new();
     // Typed description scrolls horizontally so the caret stays visible
     // instead of pushing the right border off-screen.
@@ -6108,13 +6122,21 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
     let desc_row = body.len();
     body.push((
         vec![
-            Span::styled("+ ", Style::default().fg(CYAN)),
+            Span::styled("+ ", Style::default().fg(app.theme.cyan)),
             Span::styled(
                 desc_visible,
-                Style::default().fg(if on(AddFocus::Desc) { BRIGHT } else { INK }),
+                Style::default().fg(if on(AddFocus::Desc) {
+                    app.theme.bright
+                } else {
+                    app.theme.ink
+                }),
             ),
         ],
-        Style::default().bg(if on(AddFocus::Desc) { TINT } else { BG }),
+        Style::default().bg(if on(AddFocus::Desc) {
+            app.theme.tint
+        } else {
+            app.theme.background
+        }),
     ));
     let mut caret = if d.focus == AddFocus::Desc {
         Some((desc_row, 2 + desc_caret_x))
@@ -6124,31 +6146,43 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
     // Attribute chips: unset stays grey, set values take unique colors so
     // the row itself shows what the task already carries.
     let (tag_chip, tag_color) = if d.tags.is_empty() {
-        ("# tags".to_string(), DIM)
+        ("# tags".to_string(), app.theme.dim)
     } else {
-        (format!("# {}", d.tags.join(", ")), CYAN)
+        (format!("# {}", d.tags.join(", ")), app.theme.cyan)
     };
     let (due_chip, due_color) = if d.due.is_empty() {
-        ("~ due".to_string(), DIM)
+        ("~ due".to_string(), app.theme.dim)
     } else {
-        (format!("~ {}", d.due), YELLOW)
+        (format!("~ {}", d.due), app.theme.yellow)
     };
-    let tag_color = if on(AddFocus::Tags) { CYAN } else { tag_color };
-    let due_color = if on(AddFocus::Due) { YELLOW } else { due_color };
-    let (recur_chip, recur_color) = if backend::is_recur_cleared(&d.recur) {
-        ("* recur".to_string(), DIM)
+    let tag_color = if on(AddFocus::Tags) {
+        app.theme.cyan
     } else {
-        (format!("* {}", d.recur.trim()), BLUE)
+        tag_color
+    };
+    let due_color = if on(AddFocus::Due) {
+        app.theme.yellow
+    } else {
+        due_color
+    };
+    let (recur_chip, recur_color) = if backend::is_recur_cleared(&d.recur) {
+        ("* recur".to_string(), app.theme.dim)
+    } else {
+        (format!("* {}", d.recur.trim()), app.theme.blue)
     };
     let recur_color = if on(AddFocus::Recur) {
-        BRIGHT
+        app.theme.bright
     } else {
         recur_color
     };
     let mut chips = vec![Span::raw("  ".to_string())];
     chips.push(Span::styled(
         "[+ more] ".to_string(),
-        Style::default().fg(if on(AddFocus::More) { BRIGHT } else { DIM }),
+        Style::default().fg(if on(AddFocus::More) {
+            app.theme.bright
+        } else {
+            app.theme.dim
+        }),
     ));
     chips.push(Span::styled(
         format!("{tag_chip} "),
@@ -6157,7 +6191,7 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
     chips.push(Span::styled(due_chip, Style::default().fg(due_color)));
     if !d.project.is_empty() {
         let chip_color = if on(AddFocus::Project) {
-            BRIGHT
+            app.theme.bright
         } else {
             app.project_color(&d.project)
         };
@@ -6171,9 +6205,9 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
         chips.push(Span::styled(
             format!("  ! {label}"),
             Style::default().fg(if on(AddFocus::Priority) {
-                BRIGHT
+                app.theme.bright
             } else {
-                prio_color(label)
+                prio_color(label, &app.theme)
             }),
         ));
     }
@@ -6181,9 +6215,9 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
         chips.push(Span::styled(
             format!("  & {}", d.depends.join(", ")),
             Style::default().fg(if on(AddFocus::Depends) {
-                BRIGHT
+                app.theme.bright
             } else {
-                MAGENTA
+                app.theme.magenta
             }),
         ));
     }
@@ -6191,7 +6225,7 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
         format!(" {recur_chip}"),
         Style::default().fg(recur_color),
     ));
-    body.push((chips, Style::default().bg(BG)));
+    body.push((chips, Style::default().bg(app.theme.background)));
     if d.focus != AddFocus::Desc {
         // Contextual input: grey example text while the filter is empty,
         // vanishing as soon as the user types. The preset list still
@@ -6220,9 +6254,13 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
             body.push((
                 vec![Span::styled(
                     format!("  {visible}"),
-                    Style::default().fg(if example { DIM } else { BRIGHT }),
+                    Style::default().fg(if example {
+                        app.theme.dim
+                    } else {
+                        app.theme.bright
+                    }),
                 )],
-                Style::default().bg(BG),
+                Style::default().bg(app.theme.background),
             ));
             let x = 2 + if example { 0 } else { caret_x };
             caret = Some((row, x));
@@ -6247,8 +6285,8 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
             };
             if !ctx.is_empty() {
                 body.push((
-                    vec![Span::styled(ctx, Style::default().fg(INK2))],
-                    Style::default().bg(BG),
+                    vec![Span::styled(ctx, Style::default().fg(app.theme.ink2))],
+                    Style::default().bg(app.theme.background),
                 ));
             }
         }
@@ -6264,25 +6302,33 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
                     Span::raw("  ".to_string()),
                     Span::styled(
                         format!("{mark}{s}"),
-                        Style::default().fg(if hot { BRIGHT } else { INK2 }),
+                        Style::default().fg(if hot {
+                            app.theme.bright
+                        } else {
+                            app.theme.ink2
+                        }),
                     ),
                 ],
-                Style::default().bg(if hot { TINT } else { BG }),
+                Style::default().bg(if hot {
+                    app.theme.tint
+                } else {
+                    app.theme.background
+                }),
             ));
         }
     }
     // Frame the input mode in the shared boundary: top rule, every content
-    // row with LINE sides, bottom rule. The terminal caret shifts one cell
+    // row with line-color sides, bottom rule. The terminal caret shifts one cell
     // right for the left border.
-    items.push(ListItem::new(corners("╭", "╮")).style(Style::default().bg(BG)));
+    items.push(ListItem::new(corners("╭", "╮")).style(Style::default().bg(app.theme.background)));
     let base = items.len();
     for (spans, style) in body {
-        let mut row = vec![Span::styled("│", Style::default().fg(LINE))];
+        let mut row = vec![Span::styled("│", Style::default().fg(app.theme.line))];
         row.extend(fit_spans(spans, inner_w));
-        row.push(Span::styled("│", Style::default().fg(LINE)));
+        row.push(Span::styled("│", Style::default().fg(app.theme.line)));
         items.push(ListItem::new(Line::from(row)).style(style));
     }
-    items.push(ListItem::new(corners("╰", "╯")).style(Style::default().bg(BG)));
+    items.push(ListItem::new(corners("╰", "╯")).style(Style::default().bg(app.theme.background)));
     caret.map(|(row, x)| (base + row, x + 1))
 }
 
@@ -6347,7 +6393,10 @@ fn cursor_section(app: &App) -> String {
 
 fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let width = area.width as usize;
-    let blank = || ListItem::new(Line::from(vec![Span::raw("")])).style(Style::default().bg(BG));
+    let blank = || {
+        ListItem::new(Line::from(vec![Span::raw("")]))
+            .style(Style::default().bg(app.theme.background))
+    };
 
     // Fixed header: view title, add/search field, and their breathing room.
     // Keeping it outside the scrolling list means the capture box never
@@ -6357,12 +6406,14 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
         ListItem::new(join_right(
             vec![Span::styled(
                 app.view.title(),
-                Style::default().fg(BRIGHT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(app.theme.bright)
+                    .add_modifier(Modifier::BOLD),
             )],
-            vec![Span::styled("urgency", Style::default().fg(DIM))],
+            vec![Span::styled("urgency", Style::default().fg(app.theme.dim))],
             width,
         ))
-        .style(Style::default().bg(BG)),
+        .style(Style::default().bg(app.theme.background)),
     );
 
     let mut header_caret: Option<(usize, usize)> = None;
@@ -6377,9 +6428,9 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     } else {
                         "Type to search…  (i input)".to_string()
                     },
-                    Style::default().fg(DIM),
+                    Style::default().fg(app.theme.dim),
                 )]))
-                .style(Style::default().bg(PANEL)),
+                .style(Style::default().bg(app.theme.panel)),
             );
             if app.search_input {
                 header_caret = Some((row, 0));
@@ -6390,18 +6441,24 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
             header.push(
                 ListItem::new(Line::from(vec![Span::styled(
                     visible,
-                    Style::default().fg(BRIGHT),
+                    Style::default().fg(app.theme.bright),
                 )]))
-                .style(Style::default().bg(PANEL)),
+                .style(Style::default().bg(app.theme.panel)),
             );
             header_caret = Some((row, caret_x));
         } else {
             header.push(
                 ListItem::new(Line::from(vec![
-                    Span::styled(app.search_query.clone(), Style::default().fg(BRIGHT)),
-                    Span::styled("  (i input)".to_string(), Style::default().fg(DIM)),
+                    Span::styled(
+                        app.search_query.clone(),
+                        Style::default().fg(app.theme.bright),
+                    ),
+                    Span::styled(
+                        "  (i input)".to_string(),
+                        Style::default().fg(app.theme.dim),
+                    ),
                 ]))
-                .style(Style::default().bg(PANEL)),
+                .style(Style::default().bg(app.theme.panel)),
             );
         }
         header.push(blank());
@@ -6434,9 +6491,9 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
     if (ids.is_empty() && done.is_empty()) || nav.is_empty() {
         let hint = ListItem::new(Line::from(vec![Span::styled(
             app.view.empty_hint(),
-            Style::default().fg(DIM),
+            Style::default().fg(app.theme.dim),
         )]))
-        .style(Style::default().bg(BG));
+        .style(Style::default().bg(app.theme.background));
         f.render_widget(List::new(vec![hint]), task_area);
         return;
     }
@@ -6478,15 +6535,23 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 };
                 items.push(
                     ListItem::new(Line::from(vec![
-                        row_bar(cur, false),
+                        row_bar(cur, false, &app.theme),
                         Span::styled(
                             format!(" {label}"),
-                            Style::default().fg(if cur { BRIGHT } else { INK2 }),
+                            Style::default().fg(if cur {
+                                app.theme.bright
+                            } else {
+                                app.theme.ink2
+                            }),
                         ),
-                        Span::styled(format!("  {n}"), Style::default().fg(DIM)),
-                        Span::styled(format!("  {arrow}"), Style::default().fg(DIM)),
+                        Span::styled(format!("  {n}"), Style::default().fg(app.theme.dim)),
+                        Span::styled(format!("  {arrow}"), Style::default().fg(app.theme.dim)),
                     ]))
-                    .style(Style::default().bg(if cur { TINT } else { BG })),
+                    .style(Style::default().bg(if cur {
+                        app.theme.tint
+                    } else {
+                        app.theme.background
+                    })),
                 );
                 heights.push(1);
                 items.push(blank());
@@ -6497,7 +6562,11 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 let Some(t) = app.task(id) else { continue };
                 nav_items[nav_idx] = items.len();
                 let sel = app.selected.contains(id.as_str());
-                let bg = if cur || sel { TINT } else { BG };
+                let bg = if cur || sel {
+                    app.theme.tint
+                } else {
+                    app.theme.background
+                };
                 let lines = task_row(t, app, width, cur, sel, hide_project);
                 items.push(ListItem::new(lines).style(Style::default().bg(bg)));
                 heights.push(2);
@@ -6509,7 +6578,10 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 }
                 seen_task = false;
                 nav_items[nav_idx] = items.len();
-                items.push(ListItem::new(rule_line(width, LINE)).style(Style::default().bg(BG)));
+                items.push(
+                    ListItem::new(rule_line(width, app.theme.line))
+                        .style(Style::default().bg(app.theme.background)),
+                );
                 heights.push(1);
                 let arrow = if app.is_collapsed("COMPLETED") {
                     "▸"
@@ -6518,15 +6590,22 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 };
                 items.push(
                     ListItem::new(Line::from(vec![
-                        row_bar(cur, false),
+                        row_bar(cur, false, &app.theme),
                         Span::styled(
                             " COMPLETED".to_string(),
-                            Style::default().fg(if cur { BRIGHT } else { DIM }),
+                            Style::default().fg(if cur { app.theme.bright } else { app.theme.dim }),
                         ),
-                        Span::styled(format!("  {}", done.len()), Style::default().fg(DIM)),
-                        Span::styled(format!("  {arrow}"), Style::default().fg(DIM)),
+                        Span::styled(
+                            format!("  {}", done.len()),
+                            Style::default().fg(app.theme.dim),
+                        ),
+                        Span::styled(format!("  {arrow}"), Style::default().fg(app.theme.dim)),
                     ]))
-                    .style(Style::default().bg(if cur { TINT } else { BG })),
+                    .style(Style::default().bg(if cur {
+                        app.theme.tint
+                    } else {
+                        app.theme.background
+                    })),
                 );
                 heights.push(1);
             }
@@ -6534,9 +6613,14 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 let Some(t) = app.task(id) else { continue };
                 nav_items[nav_idx] = items.len();
                 let sel = app.selected.contains(id.as_str());
-                let bg = if cur || sel { TINT } else { BG };
+                let bg = if cur || sel {
+                    app.theme.tint
+                } else {
+                    app.theme.background
+                };
                 items.push(
-                    ListItem::new(completed_row(t, width, cur, sel)).style(Style::default().bg(bg)),
+                    ListItem::new(completed_row(t, width, cur, sel, &app.theme))
+                        .style(Style::default().bg(bg)),
                 );
                 heights.push(1);
             }
@@ -6573,10 +6657,10 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App) {
 // popup rendering
 // ---------------------------------------------------------------------------
 
-fn popup_title(p: &Popup) -> (String, Color) {
+fn popup_title(p: &Popup, theme: &Theme) -> (String, Color) {
     match p.mode {
-        PopupMode::View => ("VIEW".into(), INK2),
-        PopupMode::Edit => ("EDIT".into(), MINT),
+        PopupMode::View => ("VIEW".into(), theme.ink2),
+        PopupMode::Edit => ("EDIT".into(), theme.mint),
     }
 }
 
@@ -6585,13 +6669,17 @@ fn render_inspector_frame(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &A
     f.render_widget(Clear, area);
     // The box border brightens while the inspector holds focus and falls
     // back to the hairline color when focus shifts to the task list.
-    let border = if app.popup_list_focus { LINE } else { INK2 };
+    let border = if app.popup_list_focus {
+        app.theme.line
+    } else {
+        app.theme.ink2
+    };
     f.render_widget(
         Block::default()
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(border))
-            .style(Style::default().bg(BG)),
+            .style(Style::default().bg(app.theme.background)),
         area,
     );
     render_inspector_body(f, area, p, app);
@@ -6622,29 +6710,37 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
     let width = inner.width as usize;
 
     // Panel header: TASK + mode, then a hairline with a cyan TASK underline.
-    let (mode, mode_color) = popup_title(p);
+    let (mode, mode_color) = popup_title(p, &app.theme);
     let mut head = vec![
         Span::styled(
             "TASK",
-            Style::default().fg(BRIGHT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(app.theme.bright)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
         Span::styled(mode, Style::default().fg(mode_color)),
     ];
     if p.dirty {
-        head.push(Span::styled("  ● unsaved", Style::default().fg(YELLOW)));
+        head.push(Span::styled(
+            "  ● unsaved",
+            Style::default().fg(app.theme.yellow),
+        ));
     }
     f.render_widget(
-        Paragraph::new(Line::from(head)).style(Style::default().bg(BG)),
+        Paragraph::new(Line::from(head)).style(Style::default().bg(app.theme.background)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     let underline = width.min(4);
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("─".repeat(underline), Style::default().fg(CYAN)),
-            Span::styled("─".repeat(width - underline), Style::default().fg(LINE)),
+            Span::styled("─".repeat(underline), Style::default().fg(app.theme.cyan)),
+            Span::styled(
+                "─".repeat(width - underline),
+                Style::default().fg(app.theme.line),
+            ),
         ]))
-        .style(Style::default().bg(BG)),
+        .style(Style::default().bg(app.theme.background)),
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
     );
 
@@ -6668,15 +6764,23 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
     let marker = if desc_focused { "▸ " } else { "  " };
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(marker, Style::default().fg(CYAN)),
+            Span::styled(marker, Style::default().fg(app.theme.cyan)),
             Span::styled(
                 title_visible,
                 Style::default()
-                    .fg(if title_example { DIM } else { BRIGHT })
+                    .fg(if title_example {
+                        app.theme.dim
+                    } else {
+                        app.theme.bright
+                    })
                     .add_modifier(Modifier::BOLD),
             ),
         ]))
-        .style(Style::default().bg(if editing_desc { TINT } else { BG })),
+        .style(Style::default().bg(if editing_desc {
+            app.theme.tint
+        } else {
+            app.theme.background
+        })),
         Rect::new(inner.x, title_y, inner.width, 1),
     );
     if editing_desc && !app.add_mode {
@@ -6699,17 +6803,17 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
             F_DUE => {
                 let task = app.task(&p.task_id);
                 if task.is_some_and(is_overdue) {
-                    RED
+                    app.theme.red
                 } else if task.is_some_and(is_due_today) {
-                    YELLOW
+                    app.theme.yellow
                 } else {
-                    INK2
+                    app.theme.ink2
                 }
             }
-            F_PRIO => prio_color(prio_label(p.prio)),
-            F_TAGS => CYAN,
-            F_DEPENDS | F_RECUR => INK2,
-            _ => INK,
+            F_PRIO => prio_color(prio_label(p.prio), &app.theme),
+            F_TAGS => app.theme.cyan,
+            F_DEPENDS | F_RECUR => app.theme.ink2,
+            _ => app.theme.ink,
         }
     };
     let example_for = |field: usize| -> &'static str {
@@ -6725,7 +6829,7 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
         let focused = on && editing;
         let label = field_label(i);
         let body = popup_field_text(p, i);
-        let label_style = Style::default().fg(if on { BLUE } else { INK2 });
+        let label_style = Style::default().fg(if on { app.theme.blue } else { app.theme.ink2 });
         if focused {
             let (text, is_example) = if body.is_empty() {
                 (example_for(i).to_string(), true)
@@ -6745,23 +6849,31 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
                     Span::styled(format!(" {label:<10} "), label_style),
                     Span::styled(
                         visible_text,
-                        Style::default().fg(if is_example { DIM } else { BRIGHT }),
+                        Style::default().fg(if is_example {
+                            app.theme.dim
+                        } else {
+                            app.theme.bright
+                        }),
                     ),
                 ]))
-                .style(Style::default().bg(TINT)),
+                .style(Style::default().bg(app.theme.tint)),
             );
             if i != F_PRIO && i != F_DEPENDS && i != F_RECUR && !app.add_mode {
                 let x = 12 + visible_caret;
                 place_cursor(f, content, x, content.y as usize + row);
             }
         } else {
-            let color = if body.is_empty() { DIM } else { field_color(i) };
+            let color = if body.is_empty() {
+                app.theme.dim
+            } else {
+                field_color(i)
+            };
             lines.push(
                 ListItem::new(Line::from(vec![
                     Span::styled(format!(" {label:<10} "), label_style),
                     Span::styled(body, Style::default().fg(color)),
                 ]))
-                .style(Style::default().bg(BG)),
+                .style(Style::default().bg(app.theme.background)),
             );
         }
         if focused {
@@ -6780,9 +6892,9 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
                 lines.push(
                     ListItem::new(Line::from(vec![
                         Span::raw(" ".repeat(12)),
-                        Span::styled(text, Style::default().fg(INK2)),
+                        Span::styled(text, Style::default().fg(app.theme.ink2)),
                     ]))
-                    .style(Style::default().bg(BG)),
+                    .style(Style::default().bg(app.theme.background)),
                 );
             }
             let sugs = popup_suggestions(app, p);
@@ -6803,17 +6915,28 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
                         Span::raw(" ".repeat(12)),
                         Span::styled(
                             format!("{} {s}", if hot { "›" } else { " " }),
-                            Style::default().fg(if hot { BRIGHT } else { INK2 }),
+                            Style::default().fg(if hot {
+                                app.theme.bright
+                            } else {
+                                app.theme.ink2
+                            }),
                         ),
                     ]))
-                    .style(Style::default().bg(if hot { TINT } else { BG })),
+                    .style(Style::default().bg(if hot {
+                        app.theme.tint
+                    } else {
+                        app.theme.background
+                    })),
                 );
             }
         }
     }
 
     // Read-only block, one blank line below the editable fields.
-    lines.push(ListItem::new(Line::from(vec![Span::raw("")])).style(Style::default().bg(BG)));
+    lines.push(
+        ListItem::new(Line::from(vec![Span::raw("")]))
+            .style(Style::default().bg(app.theme.background)),
+    );
     let task = app.task(&p.task_id);
     let id_body = task.map(task_id_display).unwrap_or_default();
     let status_body = task.map(|t| t.status.clone()).unwrap_or_default();
@@ -6823,23 +6946,26 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
     let now = Local::now();
     let start_body = task.map(|t| start_display(t, now)).unwrap_or_default();
     let readonly = [
-        ("id", id_body, INK2),
-        ("status", status_body, INK),
-        ("urgency", urgency_body, ORANGE),
-        ("start", start_body, INK),
+        ("id", id_body, app.theme.ink2),
+        ("status", status_body, app.theme.ink),
+        ("urgency", urgency_body, app.theme.orange),
+        ("start", start_body, app.theme.ink),
     ];
     for (label, value, color) in readonly {
         lines.push(
             ListItem::new(Line::from(vec![
-                Span::styled(format!(" {label:<10} "), Style::default().fg(DIM)),
+                Span::styled(format!(" {label:<10} "), Style::default().fg(app.theme.dim)),
                 Span::styled(value, Style::default().fg(color)),
             ]))
-            .style(Style::default().bg(BG)),
+            .style(Style::default().bg(app.theme.background)),
         );
     }
 
     // Interactive annotation block.
-    lines.push(ListItem::new(Line::from(vec![Span::raw("")])).style(Style::default().bg(BG)));
+    lines.push(
+        ListItem::new(Line::from(vec![Span::raw("")]))
+            .style(Style::default().bg(app.theme.background)),
+    );
     let live_annotations: Vec<Annotation> = task.map(|t| t.annotations.clone()).unwrap_or_default();
     let annotation_label = if live_annotations.is_empty() {
         " annotation ".to_string()
@@ -6853,11 +6979,17 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
     };
     lines.push(
         ListItem::new(join_right(
-            vec![Span::styled(annotation_label, Style::default().fg(INK2))],
-            vec![Span::styled(annotation_hint, Style::default().fg(DIM))],
+            vec![Span::styled(
+                annotation_label,
+                Style::default().fg(app.theme.ink2),
+            )],
+            vec![Span::styled(
+                annotation_hint,
+                Style::default().fg(app.theme.dim),
+            )],
             width,
         ))
-        .style(Style::default().bg(BG)),
+        .style(Style::default().bg(app.theme.background)),
     );
     let selected_idx = p
         .annotation_idx
@@ -6876,14 +7008,26 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!(" {marker} "),
-                    Style::default().fg(if selected { CYAN } else { DIM }),
+                    Style::default().fg(if selected {
+                        app.theme.cyan
+                    } else {
+                        app.theme.dim
+                    }),
                 ),
                 Span::styled(
                     fit(&body, width.saturating_sub(3).max(1)),
-                    Style::default().fg(if selected { BRIGHT } else { INK }),
+                    Style::default().fg(if selected {
+                        app.theme.bright
+                    } else {
+                        app.theme.ink
+                    }),
                 ),
             ]))
-            .style(Style::default().bg(if selected { TINT } else { BG })),
+            .style(Style::default().bg(if selected {
+                app.theme.tint
+            } else {
+                app.theme.background
+            })),
         );
     }
     if p.annotating {
@@ -6901,13 +7045,17 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
         };
         lines.push(
             ListItem::new(Line::from(vec![
-                Span::styled(" > ", Style::default().fg(CYAN)),
+                Span::styled(" > ", Style::default().fg(app.theme.cyan)),
                 Span::styled(
                     visible,
-                    Style::default().fg(if is_example { DIM } else { BRIGHT }),
+                    Style::default().fg(if is_example {
+                        app.theme.dim
+                    } else {
+                        app.theme.bright
+                    }),
                 ),
             ]))
-            .style(Style::default().bg(TINT)),
+            .style(Style::default().bg(app.theme.tint)),
         );
         let x = 3 + visible_caret;
         if !app.add_mode {
@@ -6931,23 +7079,27 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
         .unwrap_or(2)
         .clamp(2, 8);
     for (label, color, rows) in [
-        ("BLOCKED BY", RED, &blocked_by),
-        ("BLOCKS", BLUE, &blocking),
+        ("BLOCKED BY", app.theme.red, &blocked_by),
+        ("BLOCKS", app.theme.blue, &blocking),
     ] {
         if rows.is_empty() {
             continue;
         }
-        lines.push(ListItem::new(Line::from(vec![Span::raw("")])).style(Style::default().bg(BG)));
+        lines.push(
+            ListItem::new(Line::from(vec![Span::raw("")]))
+                .style(Style::default().bg(app.theme.background)),
+        );
         lines.push(
             ListItem::new(Line::from(vec![Span::styled(
                 format!(" {label}"),
                 Style::default().fg(color),
             )]))
-            .style(Style::default().bg(BG)),
+            .style(Style::default().bg(app.theme.background)),
         );
         for rel in rows {
             lines.push(
-                ListItem::new(rel_row(rel, width, rel_id_width)).style(Style::default().bg(BG)),
+                ListItem::new(rel_row(rel, width, rel_id_width, &app.theme))
+                    .style(Style::default().bg(app.theme.background)),
             );
         }
     }
@@ -6955,7 +7107,7 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
     f.render_widget(List::new(lines), content);
 }
 
-fn render_help(f: &mut ratatui::Frame, area: Rect) {
+fn render_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     let w = area.width.saturating_sub(8).clamp(40, 68);
     let h = 34.min(area.height.saturating_sub(2)).max(12);
     let r = Rect::new(
@@ -7005,12 +7157,12 @@ fn render_help(f: &mut ratatui::Frame, area: Rect) {
                     Line::from(vec![Span::styled(
                         l.to_string(),
                         Style::default().fg(if l.trim().is_empty() {
-                            DIM
+                            theme.dim
                         } else if l == "  KEYS" || l == "  List" || l == "  Edit" || l == "  Search"
                         {
-                            BRIGHT
+                            theme.bright
                         } else {
-                            INK
+                            theme.ink
                         }),
                     )])
                 })
@@ -7019,8 +7171,8 @@ fn render_help(f: &mut ratatui::Frame, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(DIM))
-                .style(Style::default().bg(BG)),
+                .border_style(Style::default().fg(theme.dim))
+                .style(Style::default().bg(theme.background)),
         ),
         r,
     );
@@ -8656,13 +8808,13 @@ mod smoke {
     fn project_colors_are_deterministic_and_shared() {
         let mut app = App::new();
         // Stability: the same set rebuilds to the same colors.
-        let rebuilt = build_project_colors(&app.projects);
+        let rebuilt = build_project_colors(&app.projects, &app.theme);
         assert_eq!(app.project_colors, rebuilt, "colors are stable");
         // Uniqueness within the palette for the current set.
         let mut seen = HashSet::new();
         for (name, color) in &app.project_colors {
             assert!(
-                PROJECT_PALETTE.contains(color),
+                app.theme.project_palette.contains(color),
                 "{name} uses a palette accent"
             );
             assert!(seen.insert(*color), "{name} collides in the current set");
@@ -8685,14 +8837,14 @@ mod smoke {
         let (a, b) = colliding.expect("a colliding pair exists");
         let mut pair = vec![a.clone(), b.clone()];
         pair.sort();
-        let colors = build_project_colors(&pair);
+        let colors = build_project_colors(&pair, &app.theme);
         assert_ne!(
             colors[&pair[0]], colors[&pair[1]],
             "colliding pair resolves to distinct colors"
         );
         assert_eq!(
             colors[&pair[0]],
-            PROJECT_PALETTE[project_preferred_slot(&pair[0])],
+            app.theme.project_palette[project_preferred_slot(&pair[0])],
             "first in sorted order keeps its preferred slot"
         );
 
@@ -8720,6 +8872,63 @@ mod smoke {
             app.project_color("work"),
             "rendered color matches the map"
         );
+    }
+
+    #[test]
+    fn custom_theme_recolors_and_bad_theme_warns() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "siap-theme-ui-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("themes")).unwrap();
+        // Good theme: the reference with a red background.
+        let good = theme::EXAMPLE_THEME_TOML.replace("#0a0f1e", "#ff0000");
+        std::fs::write(dir.join("themes").join("crimson.toml"), &good).unwrap();
+        std::fs::write(dir.join("themes").join("broken.toml"), "background = \n").unwrap();
+
+        // A selected theme recolors the UI with no warning.
+        let (custom, warning) = theme::load_theme(&dir, Some("crimson"));
+        assert!(warning.is_none(), "valid theme stays silent");
+        assert_eq!(custom.background, Color::Rgb(255, 0, 0));
+        let mut app = App::new();
+        app.theme = custom;
+        app.sync_projects();
+        let backend = TestBackend::new(120, 40);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let recolored = buf
+            .content()
+            .iter()
+            .filter(|c| c.bg == Color::Rgb(255, 0, 0))
+            .count();
+        assert!(recolored > 0, "UI recolors from the selected theme");
+        let stale = buf
+            .content()
+            .iter()
+            .filter(|c| c.bg == Color::Rgb(10, 15, 30))
+            .count();
+        assert_eq!(stale, 0, "no surface keeps the old background");
+
+        // A broken theme falls back with a toast naming the theme.
+        let (fallback, warning) = theme::load_theme(&dir, Some("broken"));
+        assert_eq!(fallback, Theme::tokyo_night());
+        let warning = warning.expect("bad theme warns");
+        assert!(warning.contains("broken"), "{warning}");
+        let mut app = App::new();
+        app.theme = fallback;
+        app.sync_projects();
+        app.set_toast(warning);
+        assert!(
+            app.toast.contains("broken"),
+            "fallback toast names the theme"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -9028,7 +9237,11 @@ mod smoke {
             .iter()
             .position(|l| list_of(l).contains(&desc))
             .unwrap();
-        assert_eq!(buf[(28, y as u16)].bg, TINT, "coincident row stays tinted");
+        assert_eq!(
+            buf[(28, y as u16)].bg,
+            app.theme.tint,
+            "coincident row stays tinted"
+        );
 
         // Cursor moves away: the selected row keeps ▌ plus its tint.
         let other = app.open_rows()[1].clone();
@@ -9046,7 +9259,11 @@ mod smoke {
             .iter()
             .position(|l| list_of(l).contains(&desc))
             .unwrap();
-        assert_eq!(buf[(28, y as u16)].bg, TINT, "selected row is tinted");
+        assert_eq!(
+            buf[(28, y as u16)].bg,
+            app.theme.tint,
+            "selected row is tinted"
+        );
     }
 
     #[test]
@@ -10331,13 +10548,13 @@ mod smoke {
         app.popup_list_focus = false;
         assert_eq!(
             border_fg(&app),
-            INK2,
+            app.theme.ink2,
             "focused inspector uses the lighter border"
         );
         app.popup_list_focus = true;
         assert_eq!(
             border_fg(&app),
-            LINE,
+            app.theme.line,
             "list focus falls back to the hairline border"
         );
     }
@@ -10376,11 +10593,11 @@ mod smoke {
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| render(f, &app)).unwrap();
         let buf = term.backend().buffer();
-        let untinted = (30..60).all(|x| buf[(x as u16, active_y as u16)].bg != TINT);
+        let untinted = (30..60).all(|x| buf[(x as u16, active_y as u16)].bg != app.theme.tint);
         assert!(untinted, "off-cursor active row keeps no tint");
         let mint_box = (0..120).any(|x| {
             let cell = &buf[(x as u16, active_y as u16)];
-            cell.symbol() == "◉" && cell.fg == MINT
+            cell.symbol() == "◉" && cell.fg == app.theme.mint
         });
         assert!(mint_box, "active start indicator renders mint");
 
@@ -10400,7 +10617,7 @@ mod smoke {
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| render(f, &app)).unwrap();
         let buf = term.backend().buffer();
-        let cursor_tinted = (30..60).all(|x| buf[(x as u16, cursor_y as u16)].bg == TINT);
+        let cursor_tinted = (30..60).all(|x| buf[(x as u16, cursor_y as u16)].bg == app.theme.tint);
         assert!(cursor_tinted, "cursor keeps its highlight on active rows");
 
         // Completed work rests dimmed at the bottom, below open rows.
@@ -10425,7 +10642,7 @@ mod smoke {
         assert!(completed_y > last_open_y, "completed sits below open rows");
         let dimmed = (0..100).any(|x| {
             let cell = &buf[(x as u16, completed_y as u16)];
-            cell.fg == DIM && cell.modifier.contains(Modifier::CROSSED_OUT)
+            cell.fg == app.theme.dim && cell.modifier.contains(Modifier::CROSSED_OUT)
         });
         assert!(dimmed, "completed tail is dimmed and struck through");
 
@@ -10499,14 +10716,14 @@ mod smoke {
             .unwrap();
         let p1 = (0..12).any(|x| {
             let cell = &buf[(x as u16, prio_y as u16)];
-            cell.symbol() == "●" && cell.fg == RED
+            cell.symbol() == "●" && cell.fg == app.theme.red
         });
         assert!(p1, "H priority dot renders red");
         // Bright cursor row versus dim chrome.
         let cursor_y = lines.iter().position(|l| l.contains('▎')).unwrap();
         let bright_cursor = (0..100).any(|x| {
             let cell = &buf[(x as u16, cursor_y as u16)];
-            cell.fg == BRIGHT && cell.modifier.contains(Modifier::BOLD)
+            cell.fg == app.theme.bright && cell.modifier.contains(Modifier::BOLD)
         });
         assert!(bright_cursor, "cursor pops bright and bold");
         let hint_app = App::new();
@@ -10518,7 +10735,7 @@ mod smoke {
         let mut hint_term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         hint_term.draw(|f| render(f, &hint_app)).unwrap();
         let hint_buf = hint_term.backend().buffer();
-        let hint_dim = (0..60).any(|x| hint_buf[(x as u16, hint_y as u16)].fg == DIM);
+        let hint_dim = (0..60).any(|x| hint_buf[(x as u16, hint_y as u16)].fg == app.theme.dim);
         assert!(hint_dim, "hints stay faint");
         // Blocked red and active mint keep meaning without color names.
         assert!(c.contains("blocked"), "blocked marker renders");
@@ -10528,7 +10745,7 @@ mod smoke {
             .unwrap();
         let blocked_red = (0..120).any(|x| {
             let cell = &buf[(x as u16, (parent_y + 1) as u16)];
-            cell.fg == RED
+            cell.fg == app.theme.red
         });
         assert!(blocked_red, "blocked uses red");
     }

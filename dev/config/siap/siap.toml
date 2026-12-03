@@ -1,0 +1,4 @@
+# Local dev config — safe to edit, never touches ~/.config/siap.
+# Used only when XDG_CONFIG_HOME points at dev/config (see dev/run.sh).
+# SIAP_THEME env var still wins over this file when set.
+theme = "dracula"

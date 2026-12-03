@@ -19,6 +19,10 @@
 *.swo
 *~
 
+# Local dev run (./dev/run.sh) — keep example config, ignore live dev data
+/dev/data/
+/dev/taskrc
+
 # Local environment files
 .env
 .env.*
