@@ -26,13 +26,16 @@ not a row grid -- carry the structure.
   input mode), `Tab`/`Shift+Tab`/`↑`/`↓` move the results cursor, `Enter`
   jumps to the highlighted task's home view (its project view, or ALL when
   it has no project) with the cursor seated on that task, and `Esc` returns
-  to the origin view. Text fields
-  use case-insensitive substring first, then `nucleo-matcher` fuzzy matching,
-  and ID queries match a short-ID substring or UUID prefix. Projects are
+  to the origin view. A query is split into words; every word must match,
+  and each word's best field earns weighted quality: description (8) >
+  project (4) > tags (2) > ID (1), with exact > prefix > word-start >
+  substring > fuzzy inside a field. Results order by that score, then
+  urgency descending and short ID; the completed tail ranks by the same
+  score, then recency. A blank query keeps urgency order. Projects are
   derived from current tasks, sorted A–Z and rebuilt on every refresh; stale
   projects leave and an active project that disappears falls back to All.
   The launch view is Inbox with the list focused.
-- Sidebar: fixed 22-column rounded box with `VIEWS` (Inbox, Today, All),
+- Sidebar: fixed 22-column rounded box starting with Inbox, Today, and All,
   a blank line then `PROJECTS` (A–Z with live counts), a blank line then
   `TAGS` (`#tag` with open-task counts, selectable like projects and
   views), plus an `ACTIVE` timer box pinned at the
@@ -40,28 +43,42 @@ not a row grid -- carry the structure.
   `i/n` position; `Tab`/`Shift+Tab` cycle with wrap-around, no overflow
   row). Adding in a tag view inherits its tag when the draft carries
   none.
+  The `PROJECTS` and `TAGS` headers are cursor stops themselves: `Enter`
+  toggles a session-only hide-empty filter per section, dropping rows whose
+  open count is zero (completed-only projects and tags included). The
+  active view's row always stays visible, and each header keeps rendering
+  with a right-aligned action label — `hide empty` while all rows show,
+  `show all` while empty rows are hidden — so the filter's next effect and
+  the way back off are always visible. The section name uses the same `INK`
+  as the view rows (brightening with the cursor), while the action label
+  stays `DIM` grey like a row count.
   The active view renders orange with a left bar; the sidebar cursor adds a
-  tinted background. Tags are now selectable. The nav box scrolls so the
-  highlighted row stays visible when views, projects, and tags overflow,
-  with a thin scrollbar (`┃` on `│`) in its own gutter whenever content
-  overflows; its thumb reflects the viewport offset and returns to the top
-  with the first row. Below 80 columns the body shows only the focused pane:
-  the sidebar when it owns the keys, else the task list.
+  tinted background. The nav box scrolls so the highlighted row stays visible
+  when views, projects, and tags overflow, with a thin scrollbar (`┃` on
+  `│`) in its own gutter whenever content overflows; its thumb reflects the
+  viewport offset and returns to the top with the first row. Below 80
+  columns the body shows only the focused pane: the sidebar when it owns
+  the keys, else the task list.
 - Header: one slim row plus the hairline beneath it. The left names the view
   (`TASKS / ALL`, project views uppercase their name, Search adds a count
   pill); the right pins `OPEN · DUE · ACTIVE · SYNC HH:MM` totals for the
   current view (sync failures turn yellow). No tabs live here anymore.
 - Navigation: `h` focuses the sidebar from the list; `j/k` (or `↑`/`↓`)
-  move the sidebar cursor with no wrap-around (views, then projects, then
-  tags) and the view follows immediately while focus stays in the sidebar;
-  `l`/`Enter`/`→` returns focus to the list; `h`/`Esc` cancels back to the list. `Tab`/`Shift+Tab` cycle the
-  ACTIVE box with wrap-around from the list, sidebar, or read-only
-  inspector (ignored in add/search/EDIT inputs). `1`–`3`
-  jump to Inbox / Today / All and `4`+ pick project rows. `/` opens Search
+  move the sidebar cursor with no wrap-around through views, the
+  `PROJECTS` header, projects, the `TAGS` header, then tags. Landing on a
+  view makes it current immediately while focus stays in the sidebar; the
+  header stops leave the current view alone. `Enter` on a view returns
+  focus to the list, while `Enter` on a section header toggles that
+  section's filter and keeps focus; `l`/`→` returns focus to the list
+  without toggling a header. `h`/`Esc` cancels back to the list.
+  `Tab`/`Shift+Tab` cycle the ACTIVE box with wrap-around from the list,
+  sidebar, or read-only inspector (ignored in add/search/EDIT inputs).
+  `1`–`3` jump to Inbox / Today / All and `4`+ pick project rows (numbering
+  stays stable even when a project row is filtered out). `/` opens Search
   from any view and `esc` leaves Search back to the view it came from (clearing
   the query first when needed). There is no `Tab` view switching and no `i`
   inspector toggle. Switching views clears the selection and
-  parks the cursor on the first task. `→` opens exactly like
+  parks the cursor on the first task. `→` opens a task exactly like
   `Enter`. The sidebar is reachable with the read-only inspector open too;
   EDIT takes the keys until it exits.
 - Focus borders: the sidebar nav box and the task list brighten their rounded
@@ -108,7 +125,7 @@ not a row grid -- carry the structure.
   every view, with dim struck-through single-line rows carrying `✓` in the
   same table columns. The header is a cursor stop and collapses/expands; `d` toggles
   done/undone and the cursor follows into or out of the tail. The tail is
-  capped at 10 recent completions.
+  capped at 10 recent completions (in Search, the 10 best-ranked matches).
 - Quick-add: an outlined capture box with no fill (`a`) expands into the
   same rounded boundary: description, attribute chips (`[+ more] # tags ~ due`
   plus `* recur` one space after due, with project/priority/depends chips
@@ -223,6 +240,8 @@ not a row grid -- carry the structure.
   thread at a time; a tick during an in-flight sync is skipped because that
   sync already re-exports on completion.
 - No `status` editing; that field stays read-only.
+- No persistent sidebar filters: the per-section hide-empty toggles are
+  session-only and reset to showing every project and tag on launch.
 - No configurable keymap. The palette is configurable (see `docs/theme.md`):
   themes live in `~/.config/siap/themes/<name>.toml` (`$XDG_CONFIG_HOME` honored),
   selected via `SIAP_THEME` then the `theme` key in `~/.config/siap/siap.toml`,
@@ -237,7 +256,9 @@ not a row grid -- carry the structure.
 - `crossterm` — raw mode, alternate screen, and key events.
 - `chrono` — local-day due labels and relative `start` ages.
 - `serde_json` — parse `task export` JSON in mapping and backend tests.
-- `nucleo-matcher` — fuzzy Search matching.
+- `nucleo-matcher` — fuzzy scoring passed to `search`.
+- `search` (`src/search.rs`) — field-weighted Search ranking
+  (`search::Query::parse` / `Query::score`; `search_doc` builds its `Doc`).
 - `backend` (`src/backend.rs`) — `task` subprocess (`export_pending`,
   `export_completed`, `sync_args` for auto-sync, `run_write` with stderr capture, `ensure_section_uda`).
 - `theme` (`src/theme.rs`) — palette loading/selection (`themes/<name>.toml`,
@@ -272,8 +293,7 @@ fn search_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool;
 fn route_key(app: &mut App, code: KeyCode) -> bool;
 fn tasks_from_export(json: &str, now: DateTime<Local>) -> Vec<Task>;
 fn format_due_label(raw: Option<&str>, now: DateTime<Local>) -> String;
-fn search_pattern(query: &str) -> Option<NucleoPattern>;
-fn task_matches_search_query(t: &Task, query: &str, pattern: &NucleoPattern, matcher: &mut NucleoMatcher) -> bool;
+fn search_doc(t: &Task) -> search::Doc<'_>;
 ```
 
 - `render` draws one frame: slim header, body, footer, then the help
@@ -285,17 +305,23 @@ fn task_matches_search_query(t: &Task, query: &str, pattern: &NucleoPattern, mat
   owns the keys).
 - `render_sidebar` draws the nav box plus the ACTIVE timer box
   (`active_tasks_sorted` + `format_active_elapsed` + `cycle_active` with
-  `active_idx`); tag rows are selectable and filter the list.
+  `active_idx`); tag rows are selectable and filter the list, and the
+  PROJECTS/TAGS headers render as toggle rows whose right-hand
+  `hide empty` / `show all` label names the next `Enter` action.
 - `render_inspector` is the split pane; `render_popup` is the narrow-terminal
   full-body overlay. Both share `render_inspector_body`, which delegates
   `VIEW` to `render_inspector_view_body` and `EDIT` to
   `render_inspector_edit_body` (the property menu).
 - `switch_to_view`, `switch_view`, `open_search`, `leave_search`, and
   `navigate_search_selection` own view changes (`cycle_view`/`tab_views` stay
-  as test-only helpers with no hotkey); `sidebar_views` is the sidebar order
-  (Inbox, Today, All, projects A–Z, tags A–Z, never Search); `focus_sidebar`,
-  `move_sidebar` (live preview: the view follows the cursor, focus stays),
-  and `activate_sidebar_idx` (returns focus to the list) own the sidebar cursor, and
+  as test-only helpers with no hotkey); `sidebar_rows` is the sidebar order
+  (Inbox, Today, All, the PROJECTS header, visible projects A–Z, the TAGS
+  header, visible tags A–Z, never Search), with `keep_sidebar_view` applying
+  the session-only `hide_empty_projects` / `hide_empty_tags` filters and the
+  active view exempt; `focus_sidebar`, `move_sidebar` (live preview: the view
+  follows the cursor only on view rows, focus stays), and
+  `activate_sidebar_idx` (a view returns focus to the list; a header toggles
+  its filter and keeps focus) own the sidebar cursor, and
   `cycle_active`/`clamp_active_idx` own the ACTIVE selection.
   `open_edit_directly` jumps from the list straight into EDIT.
 - `reload_from_backend` runs the two exports and holds the cursor by `uuid`;
@@ -311,6 +337,9 @@ fn task_matches_search_query(t: &Task, query: &str, pattern: &NucleoPattern, mat
   caret moves, `Tab`/`Shift+Tab`/`↑`/`↓` navigation, `Enter` jump, `Esc`
   return); `route_key` owns the
   section prompt.
+- `search_doc` adapts `Task` to `search::Doc`; `open_rows`, `completed_rows`,
+  and `count_for` parse the query through `search::Query` and Search results
+  sort by score, then urgency descending and short ID.
 - `task_row` and `completed_row` build the single-line table rows
   (`ID TASK PROJECT DUE URG` via `table_columns`/`table_marker`/`pad_cell`);
   `due_short_text`/`format_due_short`/`legacy_due_short` own the shorthand due
@@ -335,7 +364,9 @@ fn task_matches_search_query(t: &Task, query: &str, pattern: &NucleoPattern, mat
   The offset lives in `App::list_offset` (`Cell<usize>`) so scrolling stays
   smooth between frames while the header remains still.
 - `smoke` tests render with `TestBackend` and cover the sidebar layout with
-  pinned header stats, sidebar views with no wrap, Search pill/origin/return,
+  pinned header stats, sidebar views with no wrap, per-section empty-row
+  filters with their active-row exemption, Search pill/origin/return,
+  Search relevance-before-urgency ranking and cross-field words,
   Search jump-to-home-view with cursor seating and no inspector, scrolling with a fixed header,
   scrollbar top/bottom seating and viewport-paced movement,
   single-line table content and truncation, priority-marker colors, start

@@ -1,6 +1,6 @@
 //! Color theme loading for siap.
 //!
-//! The built-in Tokyo Night palette is the default; users opt in by creating
+//! The built-in WarGames Tokyo Night palette is the default; users opt in by creating
 //! `themes/<name>.toml` under the config dir (`~/.config/siap/`, honoring
 //! `XDG_CONFIG_HOME`) and selecting it via `siap.toml` (`theme = "<name>"`)
 //! or the `SIAP_THEME` environment override.
@@ -66,7 +66,9 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// WarGames Tokyo Night defaults matching the previous hardcoded consts.
+    /// WarGames Tokyo Night defaults. Every role resolves to a color from
+    /// `wargames-tokyonight-color-palette.md`; `panel` repeats the background
+    /// and `tint` repeats `line`, keeping the built-in theme palette-only.
     pub fn tokyo_night() -> Self {
         let blue = Color::Rgb(61, 169, 255);
         let mint = Color::Rgb(92, 255, 198);
@@ -76,9 +78,9 @@ impl Theme {
         let orange = Color::Rgb(255, 189, 94);
         Self {
             background: Color::Rgb(10, 15, 30),
-            panel: Color::Rgb(13, 20, 36),
+            panel: Color::Rgb(10, 15, 30),
             line: Color::Rgb(30, 39, 66),
-            tint: Color::Rgb(22, 33, 60),
+            tint: Color::Rgb(30, 39, 66),
             ink: Color::Rgb(168, 182, 212),
             bright: Color::Rgb(214, 226, 255),
             ink2: Color::Rgb(138, 154, 191),
@@ -476,11 +478,13 @@ pub fn load() -> (Theme, Option<String>) {
 /// Complete reference theme matching the Tokyo Night defaults. Used by
 /// `docs/theme.md` and covered by a parse test so docs never drift.
 #[allow(dead_code)]
-pub const EXAMPLE_THEME_TOML: &str = r##"# Tokyo Night reference — copy to ~/.config/siap/themes/<name>.toml
+pub const EXAMPLE_THEME_TOML: &str = r##"# WarGames Tokyo Night reference (wargames-tokyonight-color-palette.md).
+# Copy to ~/.config/siap/themes/<name>.toml.
 background = "#0a0f1e"
-panel = "#0d1424"
+# panel reuses the background and tint reuses line: every role is palette-only.
+panel = "#0a0f1e"
 line = "#1e2742"
-tint = "#16213c"
+tint = "#1e2742"
 ink = "#a8b6d4"
 bright = "#d6e2ff"
 ink2 = "#8a9abf"
@@ -500,12 +504,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_matches_previous_hardcoded_hex() {
+    fn default_matches_palette_hex() {
         let t = Theme::tokyo_night();
         assert_eq!(t.background, Color::Rgb(10, 15, 30));
-        assert_eq!(t.panel, Color::Rgb(13, 20, 36));
+        assert_eq!(t.panel, Color::Rgb(10, 15, 30));
         assert_eq!(t.line, Color::Rgb(30, 39, 66));
-        assert_eq!(t.tint, Color::Rgb(22, 33, 60));
+        assert_eq!(t.tint, Color::Rgb(30, 39, 66));
         assert_eq!(t.ink, Color::Rgb(168, 182, 212));
         assert_eq!(t.bright, Color::Rgb(214, 226, 255));
         assert_eq!(t.ink2, Color::Rgb(138, 154, 191));

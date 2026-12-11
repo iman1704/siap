@@ -5,9 +5,11 @@
 //!
 //! - A left sidebar holds navigation: Inbox / Today / All plus one row
 //!   per project and one row per tag, each with a live count, plus an
-//!   ACTIVE timer box (`Tab` cycles the running task). The slim header
-//!   names the view (`TASKS / ALL`) with open/due/active/sync totals.
-//!   Search lives on `/` instead of a sidebar row.
+//!   ACTIVE timer box (`Tab` cycles the running task). The PROJECTS and
+//!   TAGS headers are cursor stops that toggle hiding empty rows for
+//!   their section. The slim header names the view (`TASKS / ALL`) with
+//!   open/due/active/sync totals. Search lives on `/` instead of a
+//!   sidebar row.
 //! - Single-line task table (ID TASK PROJECT DUE URG) with an `ALL`
 //!   header, shorthand due labels (`12D OVR`, `TODAY`, `TMRW`, `HH·MM`), and an
 //!   inverted selected row; active tasks keep a mint ▶ marker.
@@ -30,6 +32,7 @@
 
 #[allow(dead_code)]
 mod backend;
+mod search;
 mod theme;
 
 use std::cell::Cell;
@@ -46,12 +49,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use nucleo_matcher::pattern::{
-    CaseMatching as NucleoCase, Normalization as NucleoNorm, Pattern as NucleoPattern,
-};
-use nucleo_matcher::{
-    Config as NucleoConfig, Matcher as NucleoMatcher, Utf32Str as NucleoUtf32Str,
-};
+use nucleo_matcher::{Config as NucleoConfig, Matcher as NucleoMatcher};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
@@ -889,6 +887,24 @@ impl View {
 // popup — read-only VIEW by default, e enters EDIT
 // ---------------------------------------------------------------------------
 
+/// Sidebar sections whose empty rows can be hidden. Each section owns a
+/// session-only toggle, reached by moving the sidebar cursor onto the
+/// section header and pressing `Enter`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SidebarToggle {
+    Projects,
+    Tags,
+}
+
+/// One sidebar cursor stop: a selectable view row, or a section-header
+/// button that filters its section (not a view, so it never switches the
+/// current view).
+#[derive(Clone, Debug, PartialEq)]
+enum SidebarRow {
+    View(View),
+    Toggle(SidebarToggle),
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PopupMode {
     View,
@@ -1264,68 +1280,32 @@ fn task_id_display(t: &Task) -> String {
     t.uuid.chars().take(8).collect()
 }
 
-/// Parse the Search query into a fuzzy pattern. `None` when blank, so an
-/// empty query keeps matching everything.
-fn search_pattern(query: &str) -> Option<NucleoPattern> {
-    let q = query.trim();
-    if q.is_empty() {
-        return None;
+/// Borrowed fields the Search engine ranks (see `src/search.rs`).
+fn search_doc(t: &Task) -> search::Doc<'_> {
+    search::Doc {
+        desc: &t.desc,
+        project: &t.project,
+        tags: &t.tags,
+        short_id: t.short_id,
+        uuid: &t.uuid,
     }
-    Some(NucleoPattern::parse(
-        q,
-        NucleoCase::Ignore,
-        NucleoNorm::Smart,
-    ))
 }
 
-/// One fuzzy check of a haystack against an already-parsed pattern.
-fn fuzzy_match_text(haystack: &str, pattern: &NucleoPattern, matcher: &mut NucleoMatcher) -> bool {
-    let mut buf = Vec::new();
-    pattern
-        .score(NucleoUtf32Str::new(haystack, &mut buf), matcher)
-        .is_some()
+/// Search tiebreak: taskwarrior urgency descending.
+fn search_urgency_cmp(a: &Task, b: &Task) -> std::cmp::Ordering {
+    b.urgency
+        .partial_cmp(&a.urgency)
+        .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-/// ID match for Search: short-ID substring plus UUID prefix, both
-/// case-insensitive. Stays exact (not fuzzy) so `1` finds 1/12/15.
-fn search_id_match(t: &Task, q: &str) -> bool {
-    if q.is_empty() {
-        return false;
+/// Search tiebreak: short ID ascending, UUID when absent.
+fn search_id_cmp(a: &Task, b: &Task) -> std::cmp::Ordering {
+    match (a.short_id, b.short_id) {
+        (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.uuid.cmp(&b.uuid)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.uuid.cmp(&b.uuid),
     }
-    if let Some(id) = t.short_id {
-        if id.to_string().contains(q) {
-            return true;
-        }
-    }
-    t.uuid.to_lowercase().starts_with(q)
-}
-
-/// Full Search predicate shared by open rows, the completed tail, and the
-/// tab count. Substring stays a fast path; fuzzy covers the rest across
-/// description, project, and tags. Sort stays urgency-desc; only the match
-/// set widens.
-fn task_matches_search_query(
-    t: &Task,
-    query: &str,
-    pattern: &NucleoPattern,
-    matcher: &mut NucleoMatcher,
-) -> bool {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    if search_id_match(t, &q) {
-        return true;
-    }
-    if t.desc.to_lowercase().contains(&q) || t.project.to_lowercase().contains(&q) {
-        return true;
-    }
-    if t.tags.iter().any(|g| g.to_lowercase().contains(&q)) {
-        return true;
-    }
-    fuzzy_match_text(&t.desc, pattern, matcher)
-        || fuzzy_match_text(&t.project, pattern, matcher)
-        || t.tags.iter().any(|g| fuzzy_match_text(g, pattern, matcher))
 }
 
 /// Comma-separated short IDs for a task's native `depends` (UUIDs stored).
@@ -1810,10 +1790,15 @@ struct App {
     section_prompt: Option<SectionPrompt>,
     popup: Option<Popup>,
     /// True while the left sidebar owns `j/k` navigation. `h` focuses it
-    /// from the list; `l`/`Enter` activates the highlighted view.
+    /// from the list; `Enter` activates the highlighted row (a section
+    /// header toggles its filter) and `l`/`→` returns to the list.
     sidebar_focus: bool,
-    /// Cursor into `sidebar_views()` while the sidebar is focused.
+    /// Cursor into `sidebar_rows()` while the sidebar is focused.
     sidebar_idx: usize,
+    /// Session-only PROJECTS filter: hide projects without open tasks.
+    hide_empty_projects: bool,
+    /// Session-only TAGS filter: hide tags without open tasks.
+    hide_empty_tags: bool,
     /// First visible row of the sidebar nav box. Follows `sidebar_idx`
     /// so the highlighted row never scrolls out of view.
     sidebar_offset: Cell<usize>,
@@ -1882,6 +1867,8 @@ impl App {
             popup: None,
             sidebar_focus: false,
             sidebar_idx: 0,
+            hide_empty_projects: false,
+            hide_empty_tags: false,
             sidebar_offset: Cell::new(0),
             active_idx: 0,
             toast: String::new(),
@@ -2065,7 +2052,6 @@ impl App {
         {
             let result = self.run_sync().map(|_| ());
             self.apply_sync_result(SyncMessage { result, ok_toast });
-            return;
         }
         #[cfg(not(test))]
         {
@@ -2252,92 +2238,91 @@ impl App {
     }
 
     /// Open (non-completed) task ids in display order.
-    /// Search, Inbox, Today, All, and tag views are flat: urgency
-    /// descending with no section grouping. Project views group by
-    /// section, then urgency.
+    /// Search ranks by relevance score, then urgency; Inbox, Today, All,
+    /// and tag views stay flat urgency-descending with no section grouping.
+    /// Project views group by section, then urgency.
     /// Native `depends` never hides rows; blocked tasks stay visible dimmed.
     fn open_rows(&self) -> Vec<String> {
-        let pattern = (self.view == View::Search)
-            .then(|| search_pattern(&self.search_query))
+        let query = (self.view == View::Search)
+            .then(|| search::Query::parse(&self.search_query))
             .flatten();
         let mut matcher = NucleoMatcher::new(NucleoConfig::DEFAULT);
-        let mut tops: Vec<&Task> = self
+        let mut tops: Vec<(&Task, u64)> = self
             .tasks
             .iter()
-            .filter(|t| {
-                if !self.view.matches(t) {
-                    return false;
-                }
-                match &pattern {
-                    Some(p) => task_matches_search_query(t, &self.search_query, p, &mut matcher),
-                    None => true,
-                }
+            .filter(|t| self.view.matches(t))
+            .filter_map(|t| match &query {
+                Some(q) => q.score(search_doc(t), &mut matcher).map(|score| (t, score)),
+                None => Some((t, 0)),
             })
             .collect();
-        if matches!(
+        if query.is_some() {
+            // Search: relevance first, then urgency and ID.
+            tops.sort_by(|(a, sa), (b, sb)| {
+                sb.cmp(sa)
+                    .then_with(|| search_urgency_cmp(a, b))
+                    .then_with(|| search_id_cmp(a, b))
+            });
+        } else if matches!(
             self.view,
             View::Search | View::Inbox | View::Today | View::All | View::Tag(_)
         ) {
-            tops.sort_by(|a, b| {
-                b.urgency
-                    .partial_cmp(&a.urgency)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.uuid.cmp(&b.uuid))
+            tops.sort_by(|(a, _), (b, _)| {
+                search_urgency_cmp(a, b).then_with(|| a.uuid.cmp(&b.uuid))
             });
         } else {
             // Unsectioned first, then the registry order, urgency desc within.
-            tops.sort_by(|a, b| {
+            tops.sort_by(|(a, _), (b, _)| {
                 self.section_rank(&a.section)
                     .cmp(&self.section_rank(&b.section))
                     .then_with(|| a.section.to_lowercase().cmp(&b.section.to_lowercase()))
-                    .then_with(|| {
-                        b.urgency
-                            .partial_cmp(&a.urgency)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
+                    .then_with(|| search_urgency_cmp(a, b))
                     .then_with(|| a.uuid.cmp(&b.uuid))
             });
         }
-        let mut rows = Vec::new();
-        for t in tops {
-            rows.push(t.uuid.clone());
-        }
-        rows
+        tops.into_iter().map(|(t, _)| t.uuid.clone()).collect()
     }
 
     fn completed_rows(&self) -> Vec<String> {
-        // Dimmed COMPLETED tail: recent completions by `end` desc, capped at
-        // 10, still filtered by the current view. `deleted` never reaches
-        // here (`is_open` + status filter); missing `end` sorts last.
-        let pattern = (self.view == View::Search)
-            .then(|| search_pattern(&self.search_query))
+        // Dimmed COMPLETED tail: ten tasks at most, still filtered by the
+        // current view. In Search, relevance ranks first and recency breaks
+        // ties; elsewhere it stays the ten most recent completions.
+        // `deleted` never reaches here (only completed status is kept);
+        // missing `end` sorts last.
+        let query = (self.view == View::Search)
+            .then(|| search::Query::parse(&self.search_query))
             .flatten();
         let mut matcher = NucleoMatcher::new(NucleoConfig::DEFAULT);
-        let mut done: Vec<&Task> = self
+        let mut done: Vec<(&Task, u64)> = self
             .tasks
             .iter()
-            .filter(|t| {
-                if t.status != "completed" {
-                    return false;
-                }
-                let search_ok = match &pattern {
-                    Some(p) => task_matches_search_query(t, &self.search_query, p, &mut matcher),
-                    None => true,
+            .filter(|t| t.status == "completed")
+            .filter_map(|t| {
+                let score = match &query {
+                    Some(q) => q.score(search_doc(t), &mut matcher)?,
+                    None => 0,
                 };
-                search_ok
-                    && match &self.view {
-                        View::Search => true,
-                        View::All => true,
-                        View::Project(p) => &t.project == p,
-                        View::Tag(tag) => t.tags.iter().any(|g| g == tag),
-                        View::Inbox => t.project.is_empty(),
-                        View::Today => is_overdue(t) || is_due_today(t),
-                    }
+                let view_ok = match &self.view {
+                    View::Search | View::All => true,
+                    View::Project(p) => &t.project == p,
+                    View::Tag(tag) => t.tags.iter().any(|g| g == tag),
+                    View::Inbox => t.project.is_empty(),
+                    View::Today => is_overdue(t) || is_due_today(t),
+                };
+                view_ok.then_some((t, score))
             })
             .collect();
-        done.sort_by(|a, b| b.end.cmp(&a.end).then_with(|| a.uuid.cmp(&b.uuid)));
+        if query.is_some() {
+            done.sort_by(|(a, sa), (b, sb)| {
+                sb.cmp(sa)
+                    .then_with(|| b.end.cmp(&a.end))
+                    .then_with(|| search_id_cmp(a, b))
+            });
+        } else {
+            done.sort_by(|(a, _), (b, _)| b.end.cmp(&a.end).then_with(|| a.uuid.cmp(&b.uuid)));
+        }
         done.truncate(10);
-        done.iter().map(|t| t.uuid.clone()).collect()
+        done.into_iter().map(|(t, _)| t.uuid.clone()).collect()
     }
 }
 
@@ -2484,17 +2469,14 @@ impl App {
 
     fn count_for(&self, view: &View) -> usize {
         if *view == View::Search {
-            let Some(pattern) = search_pattern(&self.search_query) else {
+            let Some(query) = search::Query::parse(&self.search_query) else {
                 return self.tasks.iter().filter(|t| view.matches(t)).count();
             };
             let mut matcher = NucleoMatcher::new(NucleoConfig::DEFAULT);
             return self
                 .tasks
                 .iter()
-                .filter(|t| {
-                    view.matches(t)
-                        && task_matches_search_query(t, &self.search_query, &pattern, &mut matcher)
-                })
+                .filter(|t| view.matches(t) && query.score(search_doc(t), &mut matcher).is_some())
                 .count();
         }
         self.tasks.iter().filter(|t| view.matches(t)).count()
@@ -2673,28 +2655,67 @@ impl App {
         views
     }
 
-    /// Selectable sidebar rows: Inbox, Today, All, then projects A–Z,
-    /// then tags A–Z. Search stays `/`-only.
-    fn sidebar_views(&self) -> Vec<View> {
-        let mut views = vec![View::Inbox, View::Today, View::All];
-        views.extend(self.projects.iter().cloned().map(View::Project));
+    /// One cursor stop per pinned view, then the PROJECTS header button
+    /// and every visible project, then the TAGS header button and every
+    /// visible tag. Search stays `/`-only.
+    fn sidebar_rows(&self) -> Vec<SidebarRow> {
+        let mut rows = vec![
+            SidebarRow::View(View::Inbox),
+            SidebarRow::View(View::Today),
+            SidebarRow::View(View::All),
+            SidebarRow::Toggle(SidebarToggle::Projects),
+        ];
+        for project in &self.projects {
+            let view = View::Project(project.clone());
+            if self.keep_sidebar_view(&view, SidebarToggle::Projects) {
+                rows.push(SidebarRow::View(view));
+            }
+        }
+        rows.push(SidebarRow::Toggle(SidebarToggle::Tags));
         let mut tags = HashSet::new();
         for t in &self.tasks {
-            for g in &t.tags {
-                tags.insert(g.clone());
-            }
+            tags.extend(t.tags.iter().cloned());
         }
         let mut tags: Vec<String> = tags.into_iter().collect();
         tags.sort();
-        views.extend(tags.into_iter().map(View::Tag));
-        views
+        for tag in tags {
+            let view = View::Tag(tag);
+            if self.keep_sidebar_view(&view, SidebarToggle::Tags) {
+                rows.push(SidebarRow::View(view));
+            }
+        }
+        rows
+    }
+
+    fn hide_empty(&self, toggle: SidebarToggle) -> bool {
+        match toggle {
+            SidebarToggle::Projects => self.hide_empty_projects,
+            SidebarToggle::Tags => self.hide_empty_tags,
+        }
+    }
+
+    fn toggle_hide_empty(&mut self, toggle: SidebarToggle) {
+        match toggle {
+            SidebarToggle::Projects => self.hide_empty_projects = !self.hide_empty_projects,
+            SidebarToggle::Tags => self.hide_empty_tags = !self.hide_empty_tags,
+        }
+    }
+
+    /// A project/tag row leaves the sidebar only while its section's
+    /// filter is on, it has no open tasks (`count_for` is the pending/
+    /// active count shown on the row), and it is not the active view.
+    fn keep_sidebar_view(&self, view: &View, toggle: SidebarToggle) -> bool {
+        !self.hide_empty(toggle) || view == &self.view || self.count_for(view) > 0
     }
 
     /// Keep the sidebar cursor on the current view after a programmatic
     /// switch (number keys, project fallback).
     fn sync_sidebar_to_view(&mut self) {
-        let views = self.sidebar_views();
-        if let Some(idx) = views.iter().position(|v| *v == self.view) {
+        let rows = self.sidebar_rows();
+        if let Some(idx) = rows
+            .iter()
+            .position(|row| matches!(row, SidebarRow::View(view) if view == &self.view))
+        {
             self.sidebar_idx = idx;
         }
     }
@@ -2719,31 +2740,44 @@ impl App {
         !self.sidebar_focus && !self.in_edit()
     }
 
+    /// True while the sidebar cursor sits on a section-header button.
+    fn sidebar_cursor_on_toggle(&self) -> bool {
+        self.sidebar_rows()
+            .get(self.sidebar_idx)
+            .is_some_and(|row| matches!(row, SidebarRow::Toggle(_)))
+    }
+
     /// Focus the sidebar from the list, parking the cursor on the view.
     fn focus_sidebar(&mut self) {
         self.sync_sidebar_to_view();
         self.sidebar_focus = true;
     }
 
-    /// Activate the highlighted sidebar row and return focus to the list.
-    /// The view already follows the cursor (see `move_sidebar`), so when
-    /// the highlighted row is current this only drops focus back to the list.
+    /// Activate the highlighted sidebar row. A view row returns focus to
+    /// the list (the view already follows the cursor, see `move_sidebar`);
+    /// a section header flips its empty-row filter and keeps sidebar
+    /// focus so `Enter` can toggle it straight back.
     fn activate_sidebar_idx(&mut self, idx: usize) {
-        if let Some(view) = self.sidebar_views().get(idx).cloned() {
-            if view == self.view {
-                self.sidebar_focus = false;
-            } else {
-                self.sidebar_focus = false;
-                self.switch_to_view(view);
+        match self.sidebar_rows().get(idx).cloned() {
+            Some(SidebarRow::Toggle(toggle)) => self.toggle_hide_empty(toggle),
+            Some(SidebarRow::View(view)) => {
+                if view == self.view {
+                    self.sidebar_focus = false;
+                } else {
+                    self.sidebar_focus = false;
+                    self.switch_to_view(view);
+                }
             }
+            None => {}
         }
     }
 
-    /// Move the sidebar cursor with clamping and no wrap-around.
-    /// The view follows the cursor immediately while focus stays in the
-    /// sidebar; `l`/`Enter` only returns focus to the list.
+    /// Move the sidebar cursor with clamping and no wrap-around. Landing
+    /// on a view makes it current immediately while focus stays in the
+    /// sidebar; landing on a section header leaves the current view alone.
     fn move_sidebar(&mut self, delta: isize) {
-        let n = self.sidebar_views().len() as isize;
+        let rows = self.sidebar_rows();
+        let n = rows.len() as isize;
         if n == 0 {
             return;
         }
@@ -2753,8 +2787,9 @@ impl App {
         }
         self.sidebar_idx = next;
         if self.sidebar_focus {
-            if let Some(view) = self.sidebar_views().get(next).cloned() {
-                if view != self.view {
+            if let SidebarRow::View(view) = &rows[next] {
+                if view != &self.view {
+                    let view = view.clone();
                     self.switch_to_view(view);
                     self.sidebar_focus = true;
                 }
@@ -3234,7 +3269,7 @@ impl App {
         }
         self.clamp_active_idx();
         self.sync_sidebar_to_view();
-        let max = self.sidebar_views().len().saturating_sub(1);
+        let max = self.sidebar_rows().len().saturating_sub(1);
         self.sidebar_idx = self.sidebar_idx.min(max);
     }
 
@@ -4573,10 +4608,12 @@ fn run() -> io::Result<()> {
             if k.code == KeyCode::Char('q') {
                 break;
             }
-            // Sidebar owns `j/k` while focused; `l`/`Enter` returns to the
-            // list (the view already follows the cursor). Number keys jump
-            // to a view and return focus to the list. It also owns keys
-            // with a read-only inspector open; EDIT takes them back.
+            // Sidebar owns `j/k` while focused; `Enter` activates the row
+            // (a section header toggles its empty-row filter and keeps
+            // focus, a view returns to the list), while `l`/`→` return to
+            // the list without toggling. Number keys jump to a view and
+            // return focus to the list. It also owns keys with a read-only
+            // inspector open; EDIT takes them back.
             if app.sidebar_focus
                 && !app.add_mode
                 && app.view != View::Search
@@ -4606,7 +4643,16 @@ fn run() -> io::Result<()> {
                         app.cycle_active(-1);
                         continue;
                     }
-                    KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        let idx = app.sidebar_idx;
+                        if matches!(app.sidebar_rows().get(idx), Some(SidebarRow::Toggle(_))) {
+                            app.sidebar_focus = false;
+                        } else {
+                            app.activate_sidebar_idx(idx);
+                        }
+                        continue;
+                    }
+                    KeyCode::Enter => {
                         let idx = app.sidebar_idx;
                         app.activate_sidebar_idx(idx);
                         continue;
@@ -6241,7 +6287,7 @@ const INSPECTOR_WIDTH: u16 = 54;
 /// Blank gutter between the list and the inspector. Matches the sidebar gap
 /// so both panes sit the same distance from the task list.
 const INSPECTOR_GAP: u16 = SIDEBAR_GAP;
-/// Fixed width of the left sidebar (VIEWS / PROJECTS / TAGS + ACTIVE).
+/// Fixed width of the left sidebar (Inbox/Today/All / PROJECTS / TAGS + ACTIVE).
 /// Narrowed for the table redesign so the center keeps more columns.
 const SIDEBAR_WIDTH: u16 = 22;
 /// Blank gutter between the sidebar and the task list.
@@ -6582,8 +6628,9 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     );
 }
 
-/// Left navigation: VIEWS (Inbox/Today/All), PROJECTS, display-only TAGS,
-/// plus a display-only ACTIVE timer box pinned at the bottom.
+/// Left navigation: Inbox/Today/All, PROJECTS and TAGS (each headed by a
+/// cursorable hide-empty toggle), plus a display-only ACTIVE timer box
+/// pinned at the bottom.
 fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App) {
     if area.width < 10 || area.height < 10 {
         return;
@@ -6594,14 +6641,6 @@ fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App) {
         .split(area);
     render_sidebar_nav(f, rows[0], app);
     render_sidebar_active(f, rows[1], app);
-}
-
-fn sidebar_section_label(text: &str, theme: &Theme) -> ListItem<'static> {
-    ListItem::new(Line::from(vec![Span::styled(
-        format!(" {text}"),
-        Style::default().fg(theme.dim),
-    )]))
-    .style(Style::default().bg(theme.background))
 }
 
 /// One selectable sidebar row with a left active bar and a right count.
@@ -6649,6 +6688,43 @@ fn sidebar_nav_row(
     }))
 }
 
+/// One section-header button. The right-hand label spells out what `Enter`
+/// does next: `hide empty` while all rows show, `show all` while empty rows
+/// are hidden. The section label uses the view rows' `ink` (bright on the
+/// cursor); the action label stays dim like a row count. The normal cursor
+/// tint marks it as the sidebar's current stop.
+fn sidebar_toggle_row(
+    app: &App,
+    label: &str,
+    filtered: bool,
+    is_cursor: bool,
+    inner_w: usize,
+) -> ListItem<'static> {
+    let label_fg = if is_cursor {
+        app.theme.bright
+    } else {
+        app.theme.ink
+    };
+    let action = if filtered { "show all" } else { "hide empty" };
+    let action_fg = app.theme.dim;
+    // No leading indent: `PROJECTS` + `hide empty` plus their gap fill all
+    // 19 columns, so an indent would push the action label off the row.
+    let left = vec![Span::styled(
+        label.to_string(),
+        Style::default().fg(label_fg),
+    )];
+    let right = vec![Span::styled(action, Style::default().fg(action_fg))];
+    ListItem::new(join_right(left, right, inner_w)).style(Style::default().bg(if is_cursor {
+        app.theme.tint
+    } else {
+        app.theme.background
+    }))
+}
+
+fn sidebar_blank(theme: &Theme) -> ListItem<'static> {
+    ListItem::new(Line::default()).style(Style::default().bg(theme.background))
+}
+
 /// Translate a list viewport offset into ratatui's scrollbar position space.
 ///
 /// A `ListState` offset tops out at `total - viewport` (last row at the
@@ -6691,71 +6767,56 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
         inner.height,
     );
     let inner_w = rows_width;
-    let views = app.sidebar_views();
+    let rows = app.sidebar_rows();
     let mut items: Vec<ListItem> = Vec::new();
-    // Item index for each selectable view, so the scroll offset can keep
-    // the highlighted row visible.
-    let mut view_item: Vec<usize> = vec![0; views.len()];
-    items.push(sidebar_section_label("VIEWS", &app.theme));
-    for (i, view) in views.iter().enumerate().take(3) {
-        let label = match view {
-            View::Inbox => "INBOX".to_string(),
-            View::Today => "TODAY".to_string(),
-            View::All => "ALL".to_string(),
-            View::Project(_) | View::Tag(_) | View::Search => continue,
-        };
-        view_item[i] = items.len();
-        items.push(sidebar_nav_row(
-            app,
-            label,
-            app.count_for(view),
-            *view == app.view,
-            app.sidebar_focus && app.sidebar_idx == i,
-            inner_w,
-        ));
-    }
-    // Projects (selectable, same cursor space as views). One blank line
-    // above the section keeps the groups apart.
-    items.push(
-        ListItem::new(Line::from(vec![Span::raw("")]))
-            .style(Style::default().bg(app.theme.background)),
-    );
-    items.push(sidebar_section_label("PROJECTS", &app.theme));
-    for (i, view) in views.iter().enumerate() {
-        let View::Project(name) = view else { continue };
-        view_item[i] = items.len();
-        items.push(sidebar_nav_row(
-            app,
-            fit(name, inner_w.saturating_sub(6).max(4)),
-            app.count_for(view),
-            *view == app.view,
-            app.sidebar_focus && app.sidebar_idx == i,
-            inner_w,
-        ));
-    }
-    // Tags are selectable rows in the same cursor space as views and
-    // projects. One blank line above the section matches PROJECTS.
-    items.push(
-        ListItem::new(Line::from(vec![Span::raw("")]))
-            .style(Style::default().bg(app.theme.background)),
-    );
-    items.push(sidebar_section_label("TAGS", &app.theme));
-    for (i, view) in views.iter().enumerate() {
-        let View::Tag(tag) = view else { continue };
-        view_item[i] = items.len();
-        items.push(sidebar_nav_row(
-            app,
-            format!("#{}", fit(tag, inner_w.saturating_sub(6).max(4))),
-            app.count_for(view),
-            *view == app.view,
-            app.sidebar_focus && app.sidebar_idx == i,
-            inner_w,
-        ));
+    // Item index for each cursor row, so the scroll offset can keep the
+    // highlighted row visible (section headers included).
+    let mut row_item: Vec<usize> = vec![0; rows.len()];
+    for (i, row) in rows.iter().enumerate() {
+        match row {
+            SidebarRow::View(view) => {
+                let label = match view {
+                    View::Inbox => "INBOX".to_string(),
+                    View::Today => "TODAY".to_string(),
+                    View::All => "ALL".to_string(),
+                    View::Project(name) => fit(name, inner_w.saturating_sub(6).max(4)),
+                    View::Tag(tag) => {
+                        format!("#{}", fit(tag, inner_w.saturating_sub(6).max(4)))
+                    }
+                    View::Search => continue,
+                };
+                row_item[i] = items.len();
+                items.push(sidebar_nav_row(
+                    app,
+                    label,
+                    app.count_for(view),
+                    *view == app.view,
+                    app.sidebar_focus && app.sidebar_idx == i,
+                    inner_w,
+                ));
+            }
+            SidebarRow::Toggle(toggle) => {
+                let (label, filtered) = match toggle {
+                    SidebarToggle::Projects => ("PROJECTS", app.hide_empty_projects),
+                    SidebarToggle::Tags => ("TAGS", app.hide_empty_tags),
+                };
+                // One blank line above each section keeps the groups apart.
+                items.push(sidebar_blank(&app.theme));
+                row_item[i] = items.len();
+                items.push(sidebar_toggle_row(
+                    app,
+                    label,
+                    filtered,
+                    app.sidebar_focus && app.sidebar_idx == i,
+                    inner_w,
+                ));
+            }
+        }
     }
     // Scroll the nav box so the sidebar cursor stays visible.
     let viewport = rows_area.height as usize;
-    let cursor_item = view_item
-        .get(app.sidebar_idx.min(view_item.len().saturating_sub(1)))
+    let cursor_item = row_item
+        .get(app.sidebar_idx.min(row_item.len().saturating_sub(1)))
         .copied()
         .unwrap_or(0);
     let mut offset = app.sidebar_offset.get().min(items.len().saturating_sub(1));
@@ -6765,10 +6826,9 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
         offset = cursor_item + 1 - viewport;
     }
     offset = offset.min(items.len().saturating_sub(1));
-    // The list opens with a non-selectable "VIEWS" label above the first
-    // cursor stop. Snap back to the very top when the cursor sits on that
-    // first stop so the label returns and the scrollbar reaches the top.
-    let first_nav_item = view_item.iter().copied().min().unwrap_or(0);
+    // Snap back to the very top when the cursor sits on the first stop so
+    // the scrollbar reaches the top with the first row.
+    let first_nav_item = row_item.iter().copied().min().unwrap_or(0);
     if cursor_item == first_nav_item {
         offset = 0;
     }
@@ -6881,6 +6941,16 @@ fn footer_key_spans(hint: &str, key_fg: Color, rest_fg: Color) -> Vec<Span<'stat
     out
 }
 
+/// Sidebar footer hint; calling out `Enter` only on a section button keeps
+/// the toggle discoverable without advertising it on every view row.
+fn sidebar_footer_hint(app: &App) -> String {
+    if app.sidebar_cursor_on_toggle() {
+        "SIDEBAR · Enter toggle · h/j/k/l move".to_string()
+    } else {
+        "SIDEBAR · h/j/k/l move".to_string()
+    }
+}
+
 /// Contextual hints and the cursor position. A toast or a
 /// pending action temporarily replaces the key hints so it stays visible.
 fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
@@ -6934,7 +7004,7 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
             // VIEW is read-only: the list (or sidebar) owns the keys.
             PopupMode::View => {
                 if app.sidebar_focus {
-                    "SIDEBAR · h/j/k/l move".to_string()
+                    sidebar_footer_hint(app)
                 } else if width >= 132 {
                     "LIST · h/j/k/l move · e edit · a new · d done · s start · D delete · u undo · / search · ? help · esc close".to_string()
                 } else {
@@ -6995,7 +7065,7 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     } else if app.view == View::Search {
         "SEARCH · type · ←/→ cursor · Tab/Shift+Tab/↑/↓ move · Enter go · esc return".to_string()
     } else if app.sidebar_focus {
-        "SIDEBAR · h/j/k/l move".to_string()
+        sidebar_footer_hint(app)
     } else {
         "h/j/k/l move · Enter open · a new · d done · s start · D delete · u undo · e edit · / search · ? help · q quit"
             .to_string()
@@ -8546,6 +8616,13 @@ mod smoke {
         content_of(term.backend().buffer())
     }
 
+    fn draw_buffer(app: &App) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(120, 40);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
     /// Draw with a cursor sentinel so tests can tell a positioned typing
     /// caret from a hidden one. Returns the trimmed lines and the position.
     /// The 120-wide harness keeps the sidebar, so the list pane starts at
@@ -8654,6 +8731,35 @@ mod smoke {
                 _ => false,
             })
             .unwrap_or_else(|| panic!("uuid {uuid} in navigable rows"));
+    }
+
+    /// A mock task with the fields that matter for sidebar filtering.
+    fn sidebar_task(id: u32, desc: &str, project: &str, tags: &[&str], status: &str) -> Task {
+        let mut task = mock_tasks()[0].clone();
+        task.uuid = mock_uuid(id);
+        task.short_id = Some(id);
+        task.desc = desc.into();
+        task.project = project.into();
+        task.tags = tags.iter().map(|tag| (*tag).to_string()).collect();
+        task.section.clear();
+        task.status = status.into();
+        task.active = false;
+        task.due = "—".into();
+        task.due_raw = None;
+        task.depends.clear();
+        task.recur = "none".into();
+        task.recur_parent.clear();
+        task.start_raw = None;
+        task.end = None;
+        task.annotations.clear();
+        task
+    }
+
+    fn toggle_index(app: &App, toggle: SidebarToggle) -> usize {
+        app.sidebar_rows()
+            .iter()
+            .position(|row| matches!(row, SidebarRow::Toggle(shown) if *shown == toggle))
+            .expect("section toggle row")
     }
 
     #[test]
@@ -10419,6 +10525,199 @@ mod smoke {
             "stale project leaves the tabs"
         );
         assert!(app.view == View::All, "active project falls back to All");
+    }
+
+    #[test]
+    fn sidebar_hide_empty_filters_each_section_independently() {
+        let mut app = App::new();
+        app.tasks = vec![
+            sidebar_task(1, "live", "live-proj", &["live-tag"], "pending"),
+            sidebar_task(2, "done", "done-proj", &["done-tag"], "completed"),
+        ];
+        app.sync_projects();
+
+        let has = |app: &App, view: View| app.sidebar_rows().contains(&SidebarRow::View(view));
+        assert!(has(&app, View::Project("done-proj".into())));
+        assert!(has(&app, View::Tag("done-tag".into())));
+
+        // The PROJECTS header hides only the empty project row.
+        app.sidebar_focus = true;
+        let idx = toggle_index(&app, SidebarToggle::Projects);
+        app.activate_sidebar_idx(idx);
+        assert!(app.hide_empty_projects);
+        assert!(app.sidebar_focus, "toggling keeps sidebar focus");
+        assert!(!has(&app, View::Project("done-proj".into())));
+        assert!(has(&app, View::Project("live-proj".into())));
+        assert!(
+            has(&app, View::Tag("done-tag".into())),
+            "TAGS stays untouched"
+        );
+
+        // The TAGS header hides the empty tag independently.
+        let idx = toggle_index(&app, SidebarToggle::Tags);
+        app.activate_sidebar_idx(idx);
+        assert!(app.hide_empty_tags);
+        assert!(!has(&app, View::Tag("done-tag".into())));
+        assert!(has(&app, View::Tag("live-tag".into())));
+    }
+
+    #[test]
+    fn sidebar_hide_empty_keeps_the_active_row_visible() {
+        let mut app = App::new();
+        app.tasks = vec![
+            sidebar_task(1, "live", "live-proj", &["live-tag"], "pending"),
+            sidebar_task(2, "done", "done-proj", &["done-tag"], "completed"),
+        ];
+        app.sync_projects();
+
+        // The active project has no open tasks: the filter keeps its row
+        // so the view never disappears from under the cursor.
+        app.view = View::Project("done-proj".into());
+        app.hide_empty_projects = true;
+        app.sync_sidebar_to_view();
+        let active = SidebarRow::View(View::Project("done-proj".into()));
+        assert!(app.sidebar_rows().contains(&active));
+        assert_eq!(
+            app.sidebar_rows().get(app.sidebar_idx),
+            Some(&active),
+            "cursor stays seated on the active row"
+        );
+
+        // A tag view gets the same exemption.
+        app.view = View::Tag("done-tag".into());
+        app.hide_empty_tags = true;
+        app.sync_sidebar_to_view();
+        assert!(app
+            .sidebar_rows()
+            .contains(&SidebarRow::View(View::Tag("done-tag".into()))));
+    }
+
+    #[test]
+    fn sidebar_section_button_is_a_cursor_stop_without_switching_view() {
+        let mut app = App::new();
+        app.view = View::Project("work".into());
+        app.focus_sidebar();
+
+        // Walk up through the project rows into the PROJECTS header.
+        app.move_sidebar(-1);
+        assert_eq!(app.view, View::Project("reading".into()));
+        app.move_sidebar(-1);
+        assert_eq!(app.view, View::Project("personal".into()));
+        app.move_sidebar(-1);
+        assert_eq!(
+            app.sidebar_rows().get(app.sidebar_idx),
+            Some(&SidebarRow::Toggle(SidebarToggle::Projects))
+        );
+        assert_eq!(
+            app.view,
+            View::Project("personal".into()),
+            "a header stop leaves the view alone"
+        );
+
+        // Enter toggles the filter, keeps focus, and stays on the button.
+        app.activate_sidebar_idx(app.sidebar_idx);
+        assert!(app.hide_empty_projects);
+        assert!(app.sidebar_focus, "toggle keeps sidebar focus");
+        assert_eq!(
+            app.sidebar_rows().get(app.sidebar_idx),
+            Some(&SidebarRow::Toggle(SidebarToggle::Projects))
+        );
+        app.activate_sidebar_idx(app.sidebar_idx);
+        assert!(!app.hide_empty_projects, "Enter toggles back off");
+    }
+
+    #[test]
+    fn sidebar_section_button_renders_its_state_and_hides_rows() {
+        let mut app = App::new();
+        app.tasks = vec![
+            sidebar_task(1, "live", "live-proj", &["live-tag"], "pending"),
+            sidebar_task(2, "done", "done-proj", &["done-tag"], "completed"),
+        ];
+        app.sync_projects();
+
+        let lines = draw_lines(&app);
+        let projects = lines
+            .iter()
+            .find(|line| line.contains("PROJECTS"))
+            .expect("PROJECTS header");
+        assert!(
+            projects.contains("PROJECTS hide empty"),
+            "default header names the filter action"
+        );
+        assert!(lines.iter().any(|line| line.contains("done-proj")));
+
+        app.hide_empty_projects = true;
+        let lines = draw_lines(&app);
+        assert!(
+            !lines.iter().any(|line| line.contains("done-proj")),
+            "empty project row is hidden"
+        );
+        let projects = lines
+            .iter()
+            .find(|line| line.contains("PROJECTS"))
+            .expect("PROJECTS header stays");
+        assert!(
+            projects.contains("PROJECTS   show all"),
+            "filtered header offers the reverse action"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("done-tag")),
+            "TAGS rows stay when only PROJECTS is filtered"
+        );
+    }
+
+    #[test]
+    fn sidebar_section_label_colors_match_views_and_action_stays_grey() {
+        let mut app = App::new();
+        let header_cells = |buf: &ratatui::buffer::Buffer| -> (u16, u16, u16) {
+            let lines: Vec<String> = (0..40u16)
+                .map(|y| {
+                    (0..120u16)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect();
+            let y = lines
+                .iter()
+                .position(|line| line.contains("PROJECTS"))
+                .expect("PROJECTS header") as u16;
+            let label_x = (0..120u16)
+                .find(|&x| buf[(x, y)].symbol() == "P")
+                .expect("PROJECTS label");
+            let action_x = (0..120u16)
+                .find(|&x| {
+                    buf[(x, y)].symbol() == "h"
+                        && buf[(x + 1, y)].symbol() == "i"
+                        && buf[(x + 2, y)].symbol() == "d"
+                        && buf[(x + 3, y)].symbol() == "e"
+                })
+                .expect("hide empty action");
+            (y, label_x, action_x)
+        };
+
+        // Unfocused: the section label uses the same ink as a view row,
+        // and the action label uses the dim grey reserved for counts.
+        let buf = draw_buffer(&app);
+        let (y, label_x, action_x) = header_cells(&buf);
+        assert_eq!(buf[(label_x, y)].fg, app.theme.ink, "header uses view ink");
+        assert_eq!(buf[(action_x, y)].fg, app.theme.dim, "action uses grey");
+
+        // Focusing the header brightens the label like a view row, while
+        // the action hint stays grey and muted.
+        app.sidebar_focus = true;
+        app.sidebar_idx = toggle_index(&app, SidebarToggle::Projects);
+        let buf = draw_buffer(&app);
+        let (y, label_x, action_x) = header_cells(&buf);
+        assert_eq!(
+            buf[(label_x, y)].fg,
+            app.theme.bright,
+            "focused header matches a focused view row"
+        );
+        assert_eq!(
+            buf[(action_x, y)].fg,
+            app.theme.dim,
+            "action stays grey when focused"
+        );
     }
 
     #[test]
@@ -12770,11 +13069,11 @@ mod smoke {
     fn sidebar_scrollbar_reaches_the_top() {
         let mut app = App::new();
         app.view = View::All;
-        // 19 projects make the nav box overflow its 26-row viewport by one
+        // 20 projects make the nav box overflow its 26-row viewport by one
         // row, the case where the old cursor-based mapping missed the top.
         let template = app.tasks[0].clone();
         app.tasks.clear();
-        for i in 0..19u32 {
+        for i in 0..20u32 {
             let mut task = template.clone();
             task.uuid = mock_uuid(800 + i);
             task.short_id = Some(800 + i);
@@ -12804,9 +13103,9 @@ mod smoke {
             "sidebar thumb starts at the gutter top"
         );
 
-        // Scroll to the last project and back to INBOX: the offset snaps
-        // to zero so the VIEWS label and the thumb return to the top.
-        app.sidebar_idx = app.sidebar_views().len() - 1;
+        // Scroll to the last row and back to INBOX: the offset snaps to
+        // zero so the thumb returns to the top.
+        app.sidebar_idx = app.sidebar_rows().len() - 1;
         term.draw(|f| render(f, &app)).unwrap();
         app.sidebar_idx = 0;
         term.draw(|f| render(f, &app)).unwrap();
@@ -12908,7 +13207,7 @@ mod smoke {
         // scrolled as far as they go.
         app.cursor = app.navigable_rows().len() - 1;
         app.sidebar_focus = true;
-        app.sidebar_idx = app.sidebar_views().len() - 1;
+        app.sidebar_idx = app.sidebar_rows().len() - 1;
 
         let backend = TestBackend::new(120, 40);
         let mut term = Terminal::new(backend).unwrap();
@@ -13067,6 +13366,64 @@ mod smoke {
         let prefix: String = app.tasks[0].uuid.chars().take(4).collect();
         app.search_query = prefix;
         assert!(!app.open_rows().is_empty(), "UUID prefix matches");
+    }
+
+    #[test]
+    fn search_ranks_relevance_before_urgency() {
+        let mut app = App::new();
+        let base = app.tasks[0].clone();
+
+        let mut desc_hit = base.clone();
+        desc_hit.uuid = mock_uuid(900);
+        desc_hit.short_id = Some(900);
+        desc_hit.desc = "Work on quarterly report".into();
+        desc_hit.project = "personal".into();
+        desc_hit.tags.clear();
+        desc_hit.urgency = 1.0;
+
+        let mut project_hit = base.clone();
+        project_hit.uuid = mock_uuid(901);
+        project_hit.short_id = Some(901);
+        project_hit.desc = "Unrelated chore".into();
+        project_hit.project = "work".into();
+        project_hit.tags.clear();
+        project_hit.urgency = 99.0;
+
+        let mut tag_hit = base;
+        tag_hit.uuid = mock_uuid(902);
+        tag_hit.short_id = Some(902);
+        tag_hit.desc = "Something else".into();
+        tag_hit.project = "personal".into();
+        tag_hit.tags = vec!["work".into()];
+        tag_hit.urgency = 99.0;
+
+        app.tasks.extend([desc_hit, project_hit, tag_hit]);
+        app.view = View::Search;
+        app.search_query = "work".into();
+
+        let rows = app.open_rows();
+        let pos = |uuid: String| rows.iter().position(|id| *id == uuid).unwrap();
+        assert!(
+            pos(mock_uuid(900)) < pos(mock_uuid(901)),
+            "a description hit outranks an urgent project hit"
+        );
+        assert!(
+            pos(mock_uuid(901)) < pos(mock_uuid(902)),
+            "a project hit outranks a tag hit"
+        );
+    }
+
+    #[test]
+    fn search_matches_words_across_fields() {
+        let mut app = App::new();
+        app.view = View::Search;
+        // `nadia` lives in the description, `work` in the project.
+        app.search_query = "nadia work".into();
+        assert_eq!(
+            app.open_rows(),
+            vec![mock_uuid(3)],
+            "every query word matches, in any field"
+        );
     }
 
     #[test]

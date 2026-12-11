@@ -4,10 +4,10 @@ Source: `src/theme.rs`
 
 ## Purpose
 
-Owns the color palette behind the TUI. The built-in Tokyo Night palette is
-the default; users override it with one `themes/<name>.toml` file selected
-via `siap.toml` or the `SIAP_THEME` environment variable. Any load failure
-falls back to the built-in palette with a one-line toast warning.
+Owns the color palette behind the TUI. The built-in WarGames Tokyo Night
+palette is the default; users override it with one `themes/<name>.toml` file
+selected via `siap.toml` or the `SIAP_THEME` environment variable. Any load
+failure falls back to the built-in palette with a one-line toast warning.
 
 ## What it handles
 
@@ -15,6 +15,9 @@ falls back to the built-in palette with a one-line toast warning.
   `ink`, `bright`, `ink2`, `dim`, `blue`, `cyan`, `mint`, `red`, `yellow`,
   `orange`, `magenta`) plus the 6-slot `project_palette` order as a runtime
   `Theme` struct (`Theme::tokyo_night()` is the single source of defaults).
+  Every default value comes from `wargames-tokyonight-color-palette.md`;
+  `panel` repeats the background and `tint` repeats `line`, so no role uses
+  an off-palette blend.
 - Strict `#rrggbb` hex parsing (leading `#` required, case-insensitive).
 - Dependency-free parsing of the tiny TOML subset themes need
   (`key = "value"` plus a string array for `project_palette`); unknown keys,
@@ -89,11 +92,12 @@ pub const EXAMPLE_THEME_TOML: &str;
 ## Example
 
 ```toml
-# ~/.config/siap/themes/tokyo-storm.toml (Tokyo Night reference)
+# ~/.config/siap/themes/tokyo-storm.toml (WarGames Tokyo Night reference)
 background = "#0a0f1e"
-panel = "#0d1424"
+# panel reuses the background and tint reuses line: every role is palette-only.
+panel = "#0a0f1e"
 line = "#1e2742"
-tint = "#16213c"
+tint = "#1e2742"
 ink = "#a8b6d4"
 bright = "#d6e2ff"
 ink2 = "#8a9abf"
