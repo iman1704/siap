@@ -1,0 +1,17 @@
+# Catppuccin Mocha
+background = "#1e1e2e"
+panel = "#181825"
+line = "#313244"
+tint = "#45475a"
+ink = "#cdd6f4"
+bright = "#f5e0dc"
+ink2 = "#bac2de"
+dim = "#7f849c"
+blue = "#89b4fa"
+cyan = "#89dceb"
+mint = "#a6e3a1"
+red = "#f38ba8"
+yellow = "#f9e2af"
+orange = "#fab387"
+magenta = "#f5c2e7"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]

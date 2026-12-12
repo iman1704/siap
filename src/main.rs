@@ -937,14 +937,8 @@ impl View {
         }
     }
     fn empty_hint(&self) -> &'static str {
-        match self {
-            View::Search => "Type to search tasks.",
-            View::Inbox => "Nothing in intake. Press a to capture.",
-            View::Today => "Nothing due. Enjoy the quiet.",
-            View::All => "No pending tasks. Press a to add one.",
-            View::Project(_) => "No tasks here. Press a to add one.",
-            View::Tag(_) => "No tasks with this tag. Press a to add one.",
-        }
+        let _ = self;
+        "Nothing due. Enjoy the quiet"
     }
 }
 
@@ -1854,6 +1848,11 @@ struct App {
     confirm_delete: Option<Vec<String>>,
     section_prompt: Option<SectionPrompt>,
     popup: Option<Popup>,
+    /// Inspector enabled state. Stays true while the read-only VIEW (or
+    /// EDIT) is enabled, even when the current view has no task rows to
+    /// show. The visible `popup` is cleared over empty views but rebuilt
+    /// on the cursor task as soon as a view has tasks again.
+    inspector_open: bool,
     /// True while the left sidebar owns `j/k` navigation. `h` focuses it
     /// from the list; `Enter` activates the highlighted row (a section
     /// header toggles its filter) and `l`/`→` returns to the list.
@@ -1947,6 +1946,7 @@ impl App {
             confirm_delete: None,
             section_prompt: None,
             popup: None,
+            inspector_open: false,
             sidebar_focus: false,
             sidebar_idx: 0,
             hide_empty_projects: prefs.hide_empty_projects,
@@ -2627,24 +2627,37 @@ impl App {
 
     /// Re-seat an open inspector on the cursor task. View switches park the
     /// cursor in the new view, so a clean VIEW preview follows it instead of
-    /// going stale; an empty view (no task rows at all) closes the inspector.
+    /// going stale; an empty view (no task rows at all) hides the popup but
+    /// keeps `inspector_open` so returning to a view with tasks reopens it.
     /// Headers (including COMPLETED) keep the current preview so it re-seats
     /// as soon as the cursor returns to a task row.
     /// Dirty, editing, and annotating drafts are never touched.
     fn follow_cursor_with_popup(&mut self) {
-        let clean = self.popup.as_ref().is_some_and(|p| {
-            p.mode == PopupMode::View && !p.dirty && !p.editing && !p.notes_open && !p.annotating
-        });
-        if !clean {
+        // Enabled either explicitly (`inspector_open`) or by a directly
+        // installed clean preview (tests open `popup` without the flag).
+        if !self.inspector_open && self.popup.is_none() {
             return;
+        }
+        if let Some(p) = self.popup.as_ref() {
+            let clean = p.mode == PopupMode::View
+                && !p.dirty
+                && !p.editing
+                && !p.notes_open
+                && !p.annotating;
+            if !clean {
+                return;
+            }
         }
         if let Some(t) = self.cursor_id().and_then(|id| self.task(&id).cloned()) {
             self.popup = Some(Popup::open(self, &t));
+            self.inspector_open = true;
         } else if self
             .navigable_rows()
             .iter()
             .all(|r| !matches!(r, NavRow::Task(_) | NavRow::CompletedTask(_)))
         {
+            // No task rows: hide the preview but stay enabled so the next
+            // view with tasks reopens it.
             self.popup = None;
         }
         // Otherwise (cursor on a header): keep the preview open so moving
@@ -2658,6 +2671,7 @@ impl App {
         if self.view != View::Search {
             self.search_origin = Some(self.view.clone());
         }
+        self.inspector_open = false;
         self.popup = None;
         self.switch_to_view(View::Search);
     }
@@ -2694,6 +2708,7 @@ impl App {
                 } else {
                     View::Project(t.project.clone())
                 };
+                self.inspector_open = false;
                 self.popup = None;
                 self.switch_to_view(target);
                 // A collapsed section/COMPLETED tail would hide the target
@@ -2728,6 +2743,7 @@ impl App {
             let mut p = Popup::open(self, &t);
             p.enter_edit();
             self.popup = Some(p);
+            self.inspector_open = true;
         }
     }
 
@@ -4919,6 +4935,7 @@ fn open_cursor_row(app: &mut App) {
         Some(NavRow::Task(_)) | Some(NavRow::CompletedTask(_)) => {
             if let Some(t) = app.cursor_id().and_then(|id| app.task(&id).cloned()) {
                 app.popup = Some(Popup::open(app, &t));
+                app.inspector_open = true;
             }
         }
         None => {}
@@ -4973,6 +4990,7 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             }
         }
         KeyCode::Enter => {
+            app.inspector_open = false;
             app.popup = None;
             app.clear_toast();
         }
@@ -4984,6 +5002,7 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 app.exit_visual(false);
                 app.clear_toast();
             } else {
+                app.inspector_open = false;
                 app.popup = None;
                 app.clear_toast();
             }
@@ -5076,7 +5095,7 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
 /// focused field position. Dirty, editing, and annotating drafts are never
 /// touched (`follow_cursor_with_popup` already guards those).
 fn refresh_list_preview(app: &mut App) {
-    if app.popup.is_none() {
+    if app.popup.is_none() && !app.inspector_open {
         return;
     }
     let field = app.popup.as_ref().map(|p| p.field).unwrap_or(0);
@@ -7229,6 +7248,46 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     }
 }
 
+/// Search field. Reuses the add-box rounded boundary: line-color
+/// corners/rules with a black fill, no icon and no right hint. Empty shows
+/// the dim `Type to search…` placeholder; typed text scrolls bright.
+fn render_search_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<(usize, usize)> {
+    let inner_w = width.saturating_sub(2);
+    let corners = |l: &'static str, r: &'static str| {
+        Line::from(vec![
+            Span::styled(l.to_string(), Style::default().fg(app.theme.line)),
+            Span::styled("─".repeat(inner_w), Style::default().fg(app.theme.line)),
+            Span::styled(r.to_string(), Style::default().fg(app.theme.line)),
+        ])
+    };
+    let base = items.len();
+    items.push(ListItem::new(corners("╭", "╮")).style(Style::default().bg(app.theme.background)));
+    let (visible, caret_x, placeholder) = if app.search_query.is_empty() {
+        ("Type to search…".to_string(), 0, true)
+    } else {
+        let (visible, caret_x) =
+            visible_input(&app.search_query, app.search_cursor, inner_w.max(1));
+        (visible, caret_x, false)
+    };
+    let content = fit_spans(
+        vec![Span::styled(
+            visible,
+            Style::default().fg(if placeholder {
+                app.theme.dim
+            } else {
+                app.theme.bright
+            }),
+        )],
+        inner_w,
+    );
+    let mut row = vec![Span::styled("│", Style::default().fg(app.theme.line))];
+    row.extend(content);
+    row.push(Span::styled("│", Style::default().fg(app.theme.line)));
+    items.push(ListItem::new(Line::from(row)).style(Style::default().bg(app.theme.background)));
+    items.push(ListItem::new(corners("╰", "╯")).style(Style::default().bg(app.theme.background)));
+    Some((base + 1, 1 + caret_x))
+}
+
 /// Quick-add field. Collapsed it is a single tinted capture row; focused it
 /// expands into description, attribute chips, a contextual input, and the
 /// picker list. Description keeps immediate focus; trigger chars jump to a
@@ -7597,29 +7656,10 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
         .style(Style::default().bg(app.theme.background)),
     );
     if app.view == View::Search {
-        // The search row lands at this index; the caret follows it. The
-        // query box is always focused while Search is open.
-        let row = header.len();
-        if app.search_query.is_empty() {
-            header.push(
-                ListItem::new(Line::from(vec![Span::styled(
-                    "Type to search…".to_string(),
-                    Style::default().fg(app.theme.dim),
-                )]))
-                .style(Style::default().bg(app.theme.panel)),
-            );
-            header_caret = Some((row, 0));
-        } else {
-            let (visible, caret_x) =
-                visible_input(&app.search_query, app.search_cursor, rows_width.max(1));
-            header.push(
-                ListItem::new(Line::from(vec![Span::styled(
-                    visible,
-                    Style::default().fg(app.theme.bright),
-                )]))
-                .style(Style::default().bg(app.theme.panel)),
-            );
-            header_caret = Some((row, caret_x));
+        // The search box reuses the add-box rounded boundary; the caret
+        // follows the middle row. The query box stays focused in Search.
+        if let Some((row, x)) = render_search_box(&mut header, app, rows_width) {
+            header_caret = Some((row, x));
         }
     } else if let Some((row, x)) = render_add_box(&mut header, app, rows_width) {
         header_caret = Some((row, x));
@@ -7722,12 +7762,14 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
     }
 
     if (ids.is_empty() && done.is_empty()) || nav.is_empty() {
-        let hint = ListItem::new(Line::from(vec![Span::styled(
-            app.view.empty_hint(),
-            Style::default().fg(app.theme.dim),
-        )]))
+        let blank = ListItem::new(Line::from(vec![Span::raw("")]))
+            .style(Style::default().bg(app.theme.background));
+        let hint = ListItem::new(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(app.view.empty_hint(), Style::default().fg(app.theme.dim)),
+        ]))
         .style(Style::default().bg(app.theme.background));
-        f.render_widget(List::new(vec![hint]), rows_area);
+        f.render_widget(List::new(vec![blank, hint]), rows_area);
         return;
     }
 
@@ -9946,10 +9988,11 @@ mod smoke {
         assert!(!c.contains("Add a task"), "Search offers no add box");
         let (_, cursor) = draw_with_cursor(&app);
         // List pane x=LIST_X inside the outer frame (+1 for the border);
-        // heading line first, then the search row.
+        // heading line first, then the search box (top border plus the
+        // middle row with its own │ border).
         assert_eq!(
             cursor,
-            Position::new(LIST_X + 1 + 5, 4),
+            Position::new(LIST_X + 2 + 5, 5),
             "Search keeps the terminal caret after the query"
         );
         // Leaving Search clears the query so results never leak.
@@ -13655,8 +13698,9 @@ mod smoke {
         assert_eq!(app.search_query, "aXbc", "typing inserts at the caret");
         assert_eq!(app.search_cursor, 2);
         let (_, cursor) = draw_with_cursor(&app);
-        // Search row sits below the panel heading (+1 frame border column).
-        assert_eq!(cursor, Position::new(LIST_X + 3, 4));
+        // Search middle row sits below the heading and the box top border
+        // (+1 frame border column, +1 box │ border).
+        assert_eq!(cursor, Position::new(LIST_X + 4, 5));
         search_key(&mut app, K::Backspace, mods);
         assert_eq!(app.search_query, "abc");
         search_key(&mut app, K::Delete, mods);

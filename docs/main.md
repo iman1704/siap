@@ -95,8 +95,8 @@ not a row grid -- carry the structure.
   keyboard, so both dim while editing. The add box and Search query live
   inside the list frame, so the list stays highlighted for both.
 - List: single-line table (`ID TASK PROJECT DUE URG`) inside a plain rounded
-  frame. A `<VIEW>` heading line sits above the quick-add/search
-  field (never on the border, so the outline stays clean), with column labels
+  frame. A `<VIEW>` heading line sits above the quick-add box or the search
+  box (never on the border, so the outline stays clean), with column labels
   fixed while rows scroll (cursor always visible, and the last row can sit
   at the very bottom so the scrollbar thumb reaches the end). The thumb
   tracks the viewport offset, so it advances only when the rows scroll.
@@ -114,6 +114,8 @@ not a row grid -- carry the structure.
   section header (and above the `COMPLETED` rule) so groups read apart. The cursor
   row inverts (light background) with the marker kept as a solid hue stripe
   on the left; multi-select keeps the tint background.
+  An empty view shows one shared dim hint (`Nothing due. Enjoy the quiet`),
+  indented to the ID column with one blank line below the column labels.
   A `01 / 19` position sits at the frame's bottom-right, and a thin scrollbar
   (`┃` on `│`) fills the reserved gutter column whenever content overflows.
   Short IDs survive in
@@ -157,6 +159,10 @@ not a row grid -- carry the structure.
   Typed description and filter inputs scroll horizontally so long text keeps
   the caret on-screen instead of overflowing the box.
   Enter commits one task and stays open; `esc` leaves.
+- Search box: the same rounded `╭─╮` / `│ │` / `╰─╯` boundary in `LINE` on
+  black as the collapsed quick-add box, with no icon and no right hint.
+  Empty shows the dim `Type to search…` placeholder; a typed query renders
+  bright and scrolls horizontally to keep the caret on-screen.
 - Inspector: `Enter`/`→` on a task opens a read-only split pane on the
   right (fixed 54 columns with a 2-column gutter matching the sidebar gap); `esc`/`Enter` close
   it (`q` always quits the app instead). Search never opens it: `Enter` there jumps to the task instead.
@@ -165,8 +171,10 @@ not a row grid -- carry the structure.
   the inspector, which only ever overwrites the list. The
   inspector never takes keys in VIEW: the list and sidebar keep the cursor,
   `j`/`k` move rows and the preview follows (holding its row over headers
-  including COMPLETED and re-seating when the cursor returns to a task), and
-  every list hotkey (`space`, `s`, `d`, `u`, `D`, `m`, `v`, `r`,
+  including COMPLETED and re-seating when the cursor returns to a task).
+  An empty view (no task rows at all) hides the preview but keeps the
+  inspector enabled, so returning to a view with tasks reopens it on the
+  cursor task without pressing `Enter` again. Switching views, and every list hotkey (`space`, `s`, `d`, `u`, `D`, `m`, `v`, `r`,
   `A`/`R`/`X`, `1`–`9`, `/`, `?`) works there. `h` focuses the sidebar even
   with the inspector open. The border stays `LINE` in VIEW and brightens to
   `INK2` in EDIT; the frame carries `TASK · VIEW` / `TASK · EDIT`. `VIEW`
@@ -325,7 +333,10 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   `render_inspector_edit_body` (the property menu).
 - `switch_to_view`, `switch_view`, `open_search`, `leave_search`, and
   `navigate_search_selection` own view changes (`cycle_view`/`tab_views` stay
-  as test-only helpers with no hotkey); `sidebar_rows` is the sidebar order
+  as test-only helpers with no hotkey); `follow_cursor_with_popup` re-seats a
+  clean VIEW preview on the cursor task, hiding it over empty views while
+  `App::inspector_open` stays true so the next view with tasks reopens it;
+  `sidebar_rows` is the sidebar order
   (Inbox, Today, All, the PROJECTS header, visible projects A–Z, the TAGS
   header, visible tags A–Z, never Search), with `keep_sidebar_view` applying
   the persisted `hide_empty_projects` / `hide_empty_tags` filters and the
