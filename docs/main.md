@@ -39,13 +39,21 @@ not a row grid -- carry the structure.
   a blank line then `PROJECTS` (A–Z with live counts), a blank line then
   `TAGS` (`#tag` with open-task counts, selectable like projects and
   views), plus an `ACTIVE` timer box pinned at the
-  bottom (selected running task, `HH:MM:SS` elapsed since `start`,
-  `i/n` position; `Tab`/`Shift+Tab` cycle with wrap-around, no overflow
-  row). Adding in a tag view inherits its tag when the draft carries
+  bottom (selected running task with its `#ID` at the far right,
+  description wrapped across the remaining rows, and a due-countdown on
+  the last row — `in X days, Y hrs` / `in X hrs, Y mins` /
+  `in X mins, Y secs` / `in Y secs`, `Due now` within 30s after
+  due, `-X …` when past; omitted when the task has no due date;
+  red `#D32F2F` at 1d or less, yellow `#F57C00` above 1d but below 7d,
+  green `#388E3C` beyond; `i/n` position; `Tab`/`Shift+Tab` cycle with
+  wrap-around, no overflow row). Adding in a tag view inherits its tag when the draft carries
   none.
   The `PROJECTS` and `TAGS` headers are cursor stops themselves: `Enter`
-  toggles a session-only hide-empty filter per section, dropping rows whose
+  toggles a hide-empty filter per section, dropping rows whose
   open count is zero (completed-only projects and tags included). The
+  choice persists to `siap.toml` (`hide_empty_projects` /
+  `hide_empty_tags`) so it survives restarts; missing keys default to
+  `false` (show all). The
   active view's row always stays visible, and each header keeps rendering
   with a right-aligned action label — `hide empty` while all rows show,
   `show all` while empty rows are hidden — so the filter's next effect and
@@ -124,7 +132,9 @@ not a row grid -- carry the structure.
 - Completed tail: a hairline rule and a `COMPLETED n` header at the bottom of
   every view, with dim struck-through single-line rows carrying `✓` in the
   same table columns. The header is a cursor stop and collapses/expands; `d` toggles
-  done/undone and the cursor follows into or out of the tail. The tail is
+  done/undone and the cursor follows into or out of the tail. Collapsing the
+  header persists to `siap.toml` (`hide_completed`, default `true` so the
+  tail starts hidden). The tail is
   capped at 10 recent completions (in Search, the 10 best-ranked matches).
 - Quick-add: an outlined capture box with no fill (`a`) expands into the
   same rounded boundary: description, attribute chips (`[+ more] # tags ~ due`
@@ -240,8 +250,9 @@ not a row grid -- carry the structure.
   thread at a time; a tick during an in-flight sync is skipped because that
   sync already re-exports on completion.
 - No `status` editing; that field stays read-only.
-- No persistent sidebar filters: the per-section hide-empty toggles are
-  session-only and reset to showing every project and tag on launch.
+- Display prefs persist: `hide_empty_projects`, `hide_empty_tags`, and
+  `hide_completed` live flat in `siap.toml` and are rewritten on every
+  related UI toggle (missing keys default to `false`, `false`, `true`).
 - No configurable keymap. The palette is configurable (see `docs/theme.md`):
   themes live in `~/.config/siap/themes/<name>.toml` (`$XDG_CONFIG_HOME` honored),
   selected via `SIAP_THEME` then the `theme` key in `~/.config/siap/siap.toml`,
@@ -304,8 +315,8 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   focused, else the inspector alone (VIEW follows the list cursor, EDIT
   owns the keys).
 - `render_sidebar` draws the nav box plus the ACTIVE timer box
-  (`active_tasks_sorted` + `format_active_elapsed` + `cycle_active` with
-  `active_idx`); tag rows are selectable and filter the list, and the
+  (`active_tasks_sorted` + `format_active_countdown` / `countdown_color` /
+  `wrap_active_desc` + `cycle_active` with `active_idx`); tag rows are selectable and filter the list, and the
   PROJECTS/TAGS headers render as toggle rows whose right-hand
   `hide empty` / `show all` label names the next `Enter` action.
 - `render_inspector` is the split pane; `render_popup` is the narrow-terminal
@@ -317,7 +328,7 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   as test-only helpers with no hotkey); `sidebar_rows` is the sidebar order
   (Inbox, Today, All, the PROJECTS header, visible projects A–Z, the TAGS
   header, visible tags A–Z, never Search), with `keep_sidebar_view` applying
-  the session-only `hide_empty_projects` / `hide_empty_tags` filters and the
+  the persisted `hide_empty_projects` / `hide_empty_tags` filters and the
   active view exempt; `focus_sidebar`, `move_sidebar` (live preview: the view
   follows the cursor only on view rows, focus stays), and
   `activate_sidebar_idx` (a view returns focus to the list; a header toggles

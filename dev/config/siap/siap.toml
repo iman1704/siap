@@ -1,4 +1,10 @@
 # Local dev config — safe to edit, never touches ~/.config/siap.
 # Used only when XDG_CONFIG_HOME points at dev/config (see dev/run.sh).
 # SIAP_THEME env var still wins over this file when set.
+# "example" is the palette-only copy of the built-in WarGames Tokyo Night theme.
 theme = "dracula"
+# Display prefs (Option A, flat keys). Toggled in-app via the PROJECTS /
+# TAGS headers and the COMPLETED header; the app writes back here.
+hide_empty_projects = false
+hide_empty_tags = true
+hide_completed = true

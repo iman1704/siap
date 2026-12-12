@@ -297,23 +297,88 @@ fn mock_start_iso(mins_ago: i64) -> String {
         .to_string()
 }
 
-/// Elapsed `HH:MM:SS` since a `task export` `start` timestamp.
-/// Falls back to `--:--:--` when missing or unparseable so the ACTIVE
-/// box always keeps its shape.
-fn format_active_elapsed(start_raw: Option<&str>, now: DateTime<Local>) -> String {
-    let Some(raw) = start_raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "--:--:--".into();
+/// Countdown text + color for the ACTIVE box from a `task export` `due`
+/// timestamp. Returns `None` when the task has no due date so the timer
+/// line is omitted. Uses the alternative compact format.
+///
+/// - Future: `in X days, Y hrs` (>24h), `in X hrs, Y mins` (1h–24h),
+///   `in X mins, Y secs` (1m–59m), `in Y secs` (<1m).
+/// - Within 30s after the due time: `Due now`.
+/// - Past: `-X days, Y hrs` (>24h), `-X hrs, Y mins` (1h–24h),
+///   `-X mins, Y secs` (1m–59m), `-Y secs` (<1m).
+/// - Color: red (`#D32F2F`) when 1d or less (incl. overdue), yellow
+///   (`#F57C00`) when more than 1d but less than 7d, green (`#388E3C`)
+///   for longer.
+fn format_active_countdown(due_raw: Option<&str>, now: DateTime<Local>) -> Option<(String, Color)> {
+    let raw = due_raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let due_utc = parse_task_datetime(raw)?;
+    let remaining = (due_utc.with_timezone(&Local) - now).num_seconds();
+    if remaining <= 0 && remaining > -30 {
+        return Some(("Due now".into(), countdown_color(remaining)));
+    }
+    let text = if remaining > 0 {
+        let r = remaining;
+        if r < 60 {
+            format!("in {r} secs")
+        } else if r < 3600 {
+            format!("in {} mins, {} secs", r / 60, r % 60)
+        } else if r < 86_400 {
+            format!("in {} hrs, {} mins", r / 3600, (r % 3600) / 60)
+        } else {
+            format!("in {} days, {} hrs", r / 86_400, (r % 86_400) / 3600)
+        }
+    } else {
+        let o = -remaining;
+        if o < 60 {
+            format!("-{o} secs")
+        } else if o < 3600 {
+            format!("-{} mins, {} secs", o / 60, o % 60)
+        } else if o < 86_400 {
+            format!("-{} hrs, {} mins", o / 3600, (o % 3600) / 60)
+        } else {
+            format!("-{} days, {} hrs", o / 86_400, (o % 86_400) / 3600)
+        }
     };
-    let Some(start_utc) = parse_task_datetime(raw) else {
-        return "--:--:--".into();
-    };
-    let secs = (now - start_utc.with_timezone(&Local)).num_seconds().max(0);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
+    Some((text, countdown_color(remaining)))
+}
+
+/// Fixed countdown color, independent of the theme palette.
+fn countdown_color(remaining_secs: i64) -> Color {
+    if remaining_secs <= 86_400 {
+        Color::Rgb(0xD3, 0x2F, 0x2F)
+    } else if remaining_secs < 604_800 {
+        Color::Rgb(0xF5, 0x7C, 0x00)
+    } else {
+        Color::Rgb(0x38, 0x8E, 0x3C)
+    }
+}
+
+/// Split a description across `max_lines` rows of `width` cells so the
+/// ACTIVE box uses its full height. Wraps by characters; the last visible
+/// row truncates with `…` when the text overflows.
+fn wrap_active_desc(desc: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let width = width.max(1);
+    let max_lines = max_lines.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in desc.chars() {
+        if current.chars().count() >= width {
+            lines.push(std::mem::take(&mut current));
+            if lines.len() >= max_lines {
+                break;
+            }
+        }
+        current.push(ch);
+    }
+    if lines.len() < max_lines {
+        lines.push(current);
+    }
+    if desc.chars().count() > width * max_lines {
+        if let Some(last) = lines.last_mut() {
+            *last = fit(last, width);
+        }
+    }
+    lines
 }
 
 fn mock_uuid(id: u32) -> String {
@@ -1841,6 +1906,23 @@ impl App {
     fn new() -> Self {
         // Resolve the palette first; a bad theme falls back with a warning.
         let (theme, theme_warning) = theme::load();
+        // Display prefs live flat in siap.toml; missing keys use defaults
+        // (empty sections shown, COMPLETED hidden). Test builds stay
+        // hermetic: they ignore the real config dir and start expanded.
+        #[cfg(test)]
+        let prefs = theme::DisplayPrefs {
+            hide_empty_projects: false,
+            hide_empty_tags: false,
+            hide_completed: false,
+        };
+        #[cfg(not(test))]
+        let prefs = theme::config_dir()
+            .map(|base| theme::read_display_prefs(&base.join("siap.toml")))
+            .unwrap_or_default();
+        let mut collapsed = HashSet::new();
+        if prefs.hide_completed {
+            collapsed.insert("COMPLETED".to_string());
+        }
         let mut app = Self {
             view: View::Inbox,
             theme,
@@ -1850,7 +1932,7 @@ impl App {
             sections: Vec::new(),
             manual_sections: Vec::new(),
             cursor: 0,
-            collapsed: HashSet::new(),
+            collapsed,
             undo_snapshot: None,
             search_origin: None,
             list_offset: Cell::new(0),
@@ -1867,8 +1949,8 @@ impl App {
             popup: None,
             sidebar_focus: false,
             sidebar_idx: 0,
-            hide_empty_projects: false,
-            hide_empty_tags: false,
+            hide_empty_projects: prefs.hide_empty_projects,
+            hide_empty_tags: prefs.hide_empty_tags,
             sidebar_offset: Cell::new(0),
             active_idx: 0,
             toast: String::new(),
@@ -2366,6 +2448,9 @@ impl App {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key.to_string());
         }
+        if key == "COMPLETED" {
+            self.persist_display_prefs();
+        }
         self.clamp_cursor();
     }
 
@@ -2614,7 +2699,9 @@ impl App {
                 // A collapsed section/COMPLETED tail would hide the target
                 // row, so reveal it before seating the cursor.
                 if t.status == "completed" {
-                    self.collapsed.remove("COMPLETED");
+                    if self.collapsed.remove("COMPLETED") {
+                        self.persist_display_prefs();
+                    }
                 } else if !t.section.trim().is_empty() {
                     self.collapsed.remove(&t.section.to_uppercase());
                 }
@@ -2699,6 +2786,26 @@ impl App {
             SidebarToggle::Projects => self.hide_empty_projects = !self.hide_empty_projects,
             SidebarToggle::Tags => self.hide_empty_tags = !self.hide_empty_tags,
         }
+        self.persist_display_prefs();
+    }
+
+    /// Best-effort writeback of the three `hide_*` keys to `siap.toml`.
+    /// Preserves `theme` and unknown keys; failures are silent so a
+    /// read-only config never breaks toggling for the session.
+    fn persist_display_prefs(&self) {
+        // Tests stay hermetic: never touch the real config dir.
+        if cfg!(test) {
+            return;
+        }
+        let Some(base) = theme::config_dir() else {
+            return;
+        };
+        let prefs = theme::DisplayPrefs {
+            hide_empty_projects: self.hide_empty_projects,
+            hide_empty_tags: self.hide_empty_tags,
+            hide_completed: self.is_collapsed("COMPLETED"),
+        };
+        let _ = theme::write_display_prefs(&base.join("siap.toml"), &prefs);
     }
 
     /// A project/tag row leaves the sidebar only while its section's
@@ -4532,6 +4639,8 @@ fn print_help() {
     println!("Themes: $XDG_CONFIG_HOME/siap/themes/<name>.toml (else ~/.config/siap/themes/);");
     println!("     selected via SIAP_THEME or siap.toml `theme`; missing/broken themes");
     println!("     fall back to Tokyo Night with a toast warning.");
+    println!("Display: siap.toml `hide_empty_projects` / `hide_empty_tags` /");
+    println!("     `hide_completed` persist the PROJECTS / TAGS / COMPLETED toggles.");
 }
 
 // ---------------------------------------------------------------------------
@@ -6882,30 +6991,44 @@ fn render_sidebar_active(f: &mut ratatui::Frame, area: Rect, app: &App) {
             Style::default().fg(app.theme.dim),
         )]));
     } else {
-        let idx = if active.is_empty() {
-            0
-        } else {
-            app.active_idx % active.len()
-        };
+        let idx = app.active_idx % active.len();
         let current = active[idx];
-        lines.push(Line::from(vec![
+        let id_label = current
+            .short_id
+            .map(|id| format!("#{id}"))
+            .unwrap_or_default();
+        let left = vec![
             Span::styled("▶ ", Style::default().fg(app.theme.mint)),
             Span::styled("ACTIVE ", Style::default().fg(app.theme.mint)),
             Span::styled(
                 format!("{}/{}", idx + 1, active.len()),
                 Style::default().fg(app.theme.dim),
             ),
-        ]));
-        lines.push(Line::from(vec![Span::styled(
-            fit(&current.desc, inner_w.max(1)),
-            Style::default().fg(app.theme.ink),
-        )]));
-        lines.push(Line::from(vec![Span::styled(
-            format_active_elapsed(current.start_raw.as_deref(), now),
-            Style::default()
-                .fg(app.theme.mint)
-                .add_modifier(Modifier::BOLD),
-        )]));
+        ];
+        let right = if id_label.is_empty() {
+            vec![]
+        } else {
+            vec![Span::styled(id_label, Style::default().fg(app.theme.dim))]
+        };
+        lines.push(join_right(left, right, inner_w));
+        let countdown = format_active_countdown(current.due_raw.as_deref(), now);
+        let inner_h = inner.height as usize;
+        let desc_rows = inner_h
+            .saturating_sub(1)
+            .saturating_sub(if countdown.is_some() { 1 } else { 0 })
+            .max(1);
+        for row in wrap_active_desc(&current.desc, inner_w, desc_rows) {
+            lines.push(Line::from(vec![Span::styled(
+                row,
+                Style::default().fg(app.theme.ink),
+            )]));
+        }
+        if let Some((text, color)) = countdown {
+            lines.push(Line::from(vec![Span::styled(
+                fit(&text, inner_w.max(1)),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )]));
+        }
     }
     f.render_widget(List::new(lines), inner);
 }

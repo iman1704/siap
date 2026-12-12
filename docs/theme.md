@@ -27,7 +27,15 @@ failure falls back to the built-in palette with a one-line toast warning.
   built-in; the config dir is `$XDG_CONFIG_HOME/siap/` else
   `~/.config/siap/`, with themes at `<base>/themes/<name>.toml`.
 - Returns `(Theme, Option<warning>)` so `App` can seed its toast queue at
-  startup without changing toast rendering.
+  startup without changing toast rendering. Validation warnings name the
+  reason and point at `docs/theme.md` for the latest template.
+- Existing themes stay strict across template changes: a file missing a new
+  role, carrying an unknown key, or holding a bad hex/project_palette is
+  rejected as a whole and the app runs the built-in palette with that
+  one-line toast. Value-only changes (for example the palette-only
+  `panel`/`tint` defaults) keep loading the old file as-is; to adopt the
+  new defaults, back up `<name>.toml`, copy the reference below, and
+  re-apply custom colors.
 
 ## What it does not handle
 
@@ -76,6 +84,15 @@ pub fn load_theme(base: &Path, name_opt: Option<&str>) -> (Theme, Option<String>
 pub fn load() -> (Theme, Option<String>);
 
 pub const EXAMPLE_THEME_TOML: &str;
+
+pub struct DisplayPrefs {
+    pub hide_empty_projects: bool,
+    pub hide_empty_tags: bool,
+    pub hide_completed: bool,
+}
+
+pub fn read_display_prefs(path: &Path) -> DisplayPrefs;
+pub fn write_display_prefs(path: &Path, prefs: &DisplayPrefs) -> std::io::Result<()>;
 ```
 
 - `Theme::tokyo_night()` returns the built-in defaults; `theme.role(name)`
@@ -88,6 +105,11 @@ pub const EXAMPLE_THEME_TOML: &str;
   `load` does the same from the live environment.
 - `EXAMPLE_THEME_TOML` is the reference file below; a unit test asserts it
   parses to `Theme::tokyo_night()` so docs never drift.
+- `DisplayPrefs` holds the three flat `siap.toml` display keys
+  (`hide_empty_projects`, `hide_empty_tags`, `hide_completed`; defaults
+  `false`, `false`, `true`). `read_display_prefs` tolerates missing files
+  and bad bools by keeping defaults; `write_display_prefs` rewrites the
+  three keys in place while preserving `theme` and unknown lines.
 
 ## Example
 
