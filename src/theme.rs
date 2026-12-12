@@ -1,6 +1,6 @@
 //! Color theme loading for siap.
 //!
-//! The built-in Tokyo Night palette is the default; users opt in by creating
+//! The built-in WarGames Tokyo Night palette is the default; users opt in by creating
 //! `themes/<name>.toml` under the config dir (`~/.config/siap/`, honoring
 //! `XDG_CONFIG_HOME`) and selecting it via `siap.toml` (`theme = "<name>"`)
 //! or the `SIAP_THEME` environment override.
@@ -66,7 +66,9 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// WarGames Tokyo Night defaults matching the previous hardcoded consts.
+    /// WarGames Tokyo Night defaults. Every role resolves to a color from
+    /// `wargames-tokyonight-color-palette.md`; `panel` repeats the background
+    /// and `tint` repeats `line`, keeping the built-in theme palette-only.
     pub fn tokyo_night() -> Self {
         let blue = Color::Rgb(61, 169, 255);
         let mint = Color::Rgb(92, 255, 198);
@@ -76,9 +78,9 @@ impl Theme {
         let orange = Color::Rgb(255, 189, 94);
         Self {
             background: Color::Rgb(10, 15, 30),
-            panel: Color::Rgb(13, 20, 36),
+            panel: Color::Rgb(10, 15, 30),
             line: Color::Rgb(30, 39, 66),
-            tint: Color::Rgb(22, 33, 60),
+            tint: Color::Rgb(30, 39, 66),
             ink: Color::Rgb(168, 182, 212),
             bright: Color::Rgb(214, 226, 255),
             ink2: Color::Rgb(138, 154, 191),
@@ -382,6 +384,117 @@ pub fn theme_file_path(base: &Path, name: &str) -> PathBuf {
     base.join("themes").join(format!("{name}.toml"))
 }
 
+/// Display prefs stored flat in `siap.toml` (Option A).
+/// Missing keys fall back to defaults: empty sections shown, COMPLETED hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayPrefs {
+    pub hide_empty_projects: bool,
+    pub hide_empty_tags: bool,
+    pub hide_completed: bool,
+}
+
+impl Default for DisplayPrefs {
+    fn default() -> Self {
+        Self {
+            hide_empty_projects: false,
+            hide_empty_tags: false,
+            hide_completed: true,
+        }
+    }
+}
+
+/// Parse one TOML bool (`true` / `false`, bare, case-sensitive).
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Read the three `hide_*` keys from `siap.toml`. Missing files, parse
+/// errors, or missing keys fall back to [`DisplayPrefs::default`].
+/// Unknown keys are ignored; a malformed bool keeps its default.
+pub fn read_display_prefs(path: &Path) -> DisplayPrefs {
+    let mut prefs = DisplayPrefs::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return prefs;
+    };
+    for raw in text.lines() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = split_kv(line) else {
+            continue;
+        };
+        // Bool values are bare; tolerate a quoted "true"/"false" too.
+        let normalized = unquote(val).unwrap_or_else(|| val.to_string());
+        let Some(b) = parse_bool(&normalized) else {
+            continue;
+        };
+        match key {
+            "hide_empty_projects" => prefs.hide_empty_projects = b,
+            "hide_empty_tags" => prefs.hide_empty_tags = b,
+            "hide_completed" => prefs.hide_completed = b,
+            _ => {}
+        }
+    }
+    prefs
+}
+
+/// Write the three `hide_*` keys into `siap.toml`, preserving `theme` and
+/// any other lines. Missing file/parent dirs are created. Existing keys are
+/// replaced in place; absent keys are appended.
+pub fn write_display_prefs(path: &Path, prefs: &DisplayPrefs) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let trimmed = strip_comment(raw).trim();
+        let key = if trimmed.is_empty() {
+            None
+        } else {
+            split_kv(trimmed).map(|(k, _)| k.to_string())
+        };
+        match key.as_deref() {
+            Some("hide_empty_projects") => {
+                seen.insert("hide_empty_projects");
+                out.push(format!(
+                    "hide_empty_projects = {}",
+                    prefs.hide_empty_projects
+                ));
+            }
+            Some("hide_empty_tags") => {
+                seen.insert("hide_empty_tags");
+                out.push(format!("hide_empty_tags = {}", prefs.hide_empty_tags));
+            }
+            Some("hide_completed") => {
+                seen.insert("hide_completed");
+                out.push(format!("hide_completed = {}", prefs.hide_completed));
+            }
+            _ => out.push(raw.to_string()),
+        }
+    }
+    for (key, val) in [
+        ("hide_empty_projects", prefs.hide_empty_projects),
+        ("hide_empty_tags", prefs.hide_empty_tags),
+        ("hide_completed", prefs.hide_completed),
+    ] {
+        if !seen.contains(key) {
+            out.push(format!("{key} = {val}"));
+        }
+    }
+    let mut content = out.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    std::fs::write(path, content)
+}
+
 /// Read the `theme` key from `siap.toml`. Missing files, parse errors, or a
 /// missing/empty key all mean "no selection" (built-in default, no warning).
 pub fn read_theme_name_from_file(path: &Path) -> Option<String> {
@@ -452,7 +565,12 @@ pub fn load_theme(base: &Path, name_opt: Option<&str>) -> (Theme, Option<String>
     };
     match load_from_str(&text, name) {
         Ok(theme) => (theme, None),
-        Err(warning) => (Theme::tokyo_night(), Some(warning)),
+        Err(warning) => (
+            Theme::tokyo_night(),
+            Some(format!(
+                "{warning}; using built-in defaults (see docs/theme.md for latest template)"
+            )),
+        ),
     }
 }
 
@@ -476,11 +594,13 @@ pub fn load() -> (Theme, Option<String>) {
 /// Complete reference theme matching the Tokyo Night defaults. Used by
 /// `docs/theme.md` and covered by a parse test so docs never drift.
 #[allow(dead_code)]
-pub const EXAMPLE_THEME_TOML: &str = r##"# Tokyo Night reference — copy to ~/.config/siap/themes/<name>.toml
+pub const EXAMPLE_THEME_TOML: &str = r##"# WarGames Tokyo Night reference (wargames-tokyonight-color-palette.md).
+# Copy to ~/.config/siap/themes/<name>.toml.
 background = "#0a0f1e"
-panel = "#0d1424"
+# panel reuses the background and tint reuses line: every role is palette-only.
+panel = "#0a0f1e"
 line = "#1e2742"
-tint = "#16213c"
+tint = "#1e2742"
 ink = "#a8b6d4"
 bright = "#d6e2ff"
 ink2 = "#8a9abf"
@@ -500,12 +620,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_matches_previous_hardcoded_hex() {
+    fn default_matches_palette_hex() {
         let t = Theme::tokyo_night();
         assert_eq!(t.background, Color::Rgb(10, 15, 30));
-        assert_eq!(t.panel, Color::Rgb(13, 20, 36));
+        assert_eq!(t.panel, Color::Rgb(10, 15, 30));
         assert_eq!(t.line, Color::Rgb(30, 39, 66));
-        assert_eq!(t.tint, Color::Rgb(22, 33, 60));
+        assert_eq!(t.tint, Color::Rgb(30, 39, 66));
         assert_eq!(t.ink, Color::Rgb(168, 182, 212));
         assert_eq!(t.bright, Color::Rgb(214, 226, 255));
         assert_eq!(t.ink2, Color::Rgb(138, 154, 191));
@@ -654,5 +774,90 @@ mod tests {
             Some(PathBuf::from("/home/u/.config/siap"))
         );
         assert_eq!(config_dir_from_parts(None, None), None);
+    }
+
+    #[test]
+    fn display_prefs_default_hides_completed_only() {
+        let prefs = DisplayPrefs::default();
+        assert!(!prefs.hide_empty_projects);
+        assert!(!prefs.hide_empty_tags);
+        assert!(prefs.hide_completed);
+    }
+
+    #[test]
+    fn display_prefs_missing_file_uses_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "siap-prefs-missing-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let prefs = read_display_prefs(&dir.join("siap.toml"));
+        assert_eq!(prefs, DisplayPrefs::default());
+    }
+
+    #[test]
+    fn display_prefs_round_trip_preserves_theme() {
+        let dir = std::env::temp_dir().join(format!(
+            "siap-prefs-roundtrip-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("siap.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "theme = \"dracula\"\n").unwrap();
+        let prefs = DisplayPrefs {
+            hide_empty_projects: true,
+            hide_empty_tags: false,
+            hide_completed: true,
+        };
+        write_display_prefs(&path, &prefs).unwrap();
+        assert_eq!(read_display_prefs(&path), prefs);
+        assert_eq!(
+            read_theme_name_from_file(&path),
+            Some("dracula".to_string())
+        );
+        // Second write replaces in place instead of duplicating keys.
+        write_display_prefs(
+            &path,
+            &DisplayPrefs {
+                hide_empty_projects: false,
+                hide_empty_tags: true,
+                hide_completed: false,
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("hide_empty_projects").count(), 1);
+        assert_eq!(text.matches("hide_completed").count(), 1);
+        assert_eq!(
+            read_display_prefs(&path),
+            DisplayPrefs {
+                hide_empty_projects: false,
+                hide_empty_tags: true,
+                hide_completed: false,
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn display_prefs_bad_bool_keeps_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "siap-prefs-bad-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("siap.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "hide_completed = maybe\n").unwrap();
+        let prefs = read_display_prefs(&path);
+        assert!(prefs.hide_completed, "bad bool keeps default true");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

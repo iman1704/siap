@@ -1,10 +1,11 @@
-# Tokyo Night reference — local dev copy of the built-in defaults.
+# WarGames Tokyo Night reference — local dev copy of the built-in defaults.
 # Copy to a new file in this folder to try custom colours,
 # then point siap.toml `theme` (or SIAP_THEME) at the new name.
 background = "#0a0f1e"
-panel = "#0d1424"
+# panel reuses the background and tint reuses line: every role is palette-only.
+panel = "#0a0f1e"
 line = "#1e2742"
-tint = "#16213c"
+tint = "#1e2742"
 ink = "#a8b6d4"
 bright = "#d6e2ff"
 ink2 = "#8a9abf"

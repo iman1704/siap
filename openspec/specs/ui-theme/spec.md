@@ -7,7 +7,7 @@ Pins the WarGames Tokyo Night palette and the whitespace-first layout language s
 ## Requirements
 
 ### Requirement: Tokyo Night palette mapping
-The system SHALL use the WarGames Tokyo Night palette as the built-in default theme with fixed roles: background `#0a0f1e`, panel `#0d1424`, line `#1e2742` (spec name `tint`), cursor tint `#16213c` (code name `TINT`), primary text `#a8b6d4`, bright `#d6e2ff`, secondary `#8a9abf`, faint `#3a4a6d`, focus blue `#3da9ff`, tags cyan `#5ac8ff`, active mint `#5cffc6`, danger red `#ff5c6c`, warm yellow `#ffcc66`, numbers orange `#ffbd5e`, and blocked magenta `#ff7a9e`. The active theme MAY replace every role value, but the roles themselves SHALL stay fixed. There SHALL be no completed-green `#4af28a`; completed checks render as `✓` in line color with dim text.
+The system SHALL use the WarGames Tokyo Night palette as the built-in default theme with fixed roles: background and panel `#0a0f1e`, line and cursor/selection tint `#1e2742`, primary text `#a8b6d4`, bright `#d6e2ff`, secondary `#8a9abf`, faint `#3a4a6d`, focus blue `#3da9ff`, tags cyan `#5ac8ff`, active mint `#5cffc6`, danger red `#ff5c6c`, warm yellow `#ffcc66`, numbers orange `#ffbd5e`, and blocked magenta `#ff7a9e`. Every built-in role value SHALL come from `wargames-tokyonight-color-palette.md`; repeating a palette color across roles is allowed where a single tone serves both. The active theme MAY replace every role value, but the roles themselves SHALL stay fixed. There SHALL be no completed-green `#4af28a`; completed checks render as `✓` in line color with dim text.
 
 #### Scenario: Priority colors carry meaning
 - **WHEN** rows show H, M, and L under the default theme
@@ -94,10 +94,10 @@ The system SHALL resolve the active theme name as: `SIAP_THEME` when set to a no
 - **THEN** the system renders the built-in Tokyo Night palette with no warning
 
 ### Requirement: Theme files define the full palette
-Each theme file SHALL define all 16 color roles (`background`, `panel`, `line`, `tint`, `ink`, `bright`, `ink2`, `dim`, `blue`, `cyan`, `mint`, `red`, `yellow`, `orange`, `magenta`) as `#rrggbb` hex strings. It MAY define `project_palette` as an array of 6 role names setting the project-color order; when absent the default order SHALL be blue, mint, yellow, magenta, cyan, orange.
+Each theme file SHALL define all 15 color roles (`background`, `panel`, `line`, `tint`, `ink`, `bright`, `ink2`, `dim`, `blue`, `cyan`, `mint`, `red`, `yellow`, `orange`, `magenta`) as `#rrggbb` hex strings. It MAY define `project_palette` as an array of 6 role names setting the project-color order; when absent the default order SHALL be blue, mint, yellow, magenta, cyan, orange.
 
 #### Scenario: Full palette theme loads
-- **WHEN** the theme file defines all 16 roles with valid hex
+- **WHEN** the theme file defines all 15 roles with valid hex
 - **THEN** every UI element renders with the theme's values
 
 #### Scenario: Missing role is invalid

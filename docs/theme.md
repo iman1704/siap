@@ -4,10 +4,10 @@ Source: `src/theme.rs`
 
 ## Purpose
 
-Owns the color palette behind the TUI. The built-in Tokyo Night palette is
-the default; users override it with one `themes/<name>.toml` file selected
-via `siap.toml` or the `SIAP_THEME` environment variable. Any load failure
-falls back to the built-in palette with a one-line toast warning.
+Owns the color palette behind the TUI. The built-in WarGames Tokyo Night
+palette is the default; users override it with one `themes/<name>.toml` file
+selected via `siap.toml` or the `SIAP_THEME` environment variable. Any load
+failure falls back to the built-in palette with a one-line toast warning.
 
 ## What it handles
 
@@ -15,6 +15,9 @@ falls back to the built-in palette with a one-line toast warning.
   `ink`, `bright`, `ink2`, `dim`, `blue`, `cyan`, `mint`, `red`, `yellow`,
   `orange`, `magenta`) plus the 6-slot `project_palette` order as a runtime
   `Theme` struct (`Theme::tokyo_night()` is the single source of defaults).
+  Every default value comes from `wargames-tokyonight-color-palette.md`;
+  `panel` repeats the background and `tint` repeats `line`, so no role uses
+  an off-palette blend.
 - Strict `#rrggbb` hex parsing (leading `#` required, case-insensitive).
 - Dependency-free parsing of the tiny TOML subset themes need
   (`key = "value"` plus a string array for `project_palette`); unknown keys,
@@ -24,7 +27,15 @@ falls back to the built-in palette with a one-line toast warning.
   built-in; the config dir is `$XDG_CONFIG_HOME/siap/` else
   `~/.config/siap/`, with themes at `<base>/themes/<name>.toml`.
 - Returns `(Theme, Option<warning>)` so `App` can seed its toast queue at
-  startup without changing toast rendering.
+  startup without changing toast rendering. Validation warnings name the
+  reason and point at `docs/theme.md` for the latest template.
+- Existing themes stay strict across template changes: a file missing a new
+  role, carrying an unknown key, or holding a bad hex/project_palette is
+  rejected as a whole and the app runs the built-in palette with that
+  one-line toast. Value-only changes (for example the palette-only
+  `panel`/`tint` defaults) keep loading the old file as-is; to adopt the
+  new defaults, back up `<name>.toml`, copy the reference below, and
+  re-apply custom colors.
 
 ## What it does not handle
 
@@ -73,6 +84,15 @@ pub fn load_theme(base: &Path, name_opt: Option<&str>) -> (Theme, Option<String>
 pub fn load() -> (Theme, Option<String>);
 
 pub const EXAMPLE_THEME_TOML: &str;
+
+pub struct DisplayPrefs {
+    pub hide_empty_projects: bool,
+    pub hide_empty_tags: bool,
+    pub hide_completed: bool,
+}
+
+pub fn read_display_prefs(path: &Path) -> DisplayPrefs;
+pub fn write_display_prefs(path: &Path, prefs: &DisplayPrefs) -> std::io::Result<()>;
 ```
 
 - `Theme::tokyo_night()` returns the built-in defaults; `theme.role(name)`
@@ -85,15 +105,21 @@ pub const EXAMPLE_THEME_TOML: &str;
   `load` does the same from the live environment.
 - `EXAMPLE_THEME_TOML` is the reference file below; a unit test asserts it
   parses to `Theme::tokyo_night()` so docs never drift.
+- `DisplayPrefs` holds the three flat `siap.toml` display keys
+  (`hide_empty_projects`, `hide_empty_tags`, `hide_completed`; defaults
+  `false`, `false`, `true`). `read_display_prefs` tolerates missing files
+  and bad bools by keeping defaults; `write_display_prefs` rewrites the
+  three keys in place while preserving `theme` and unknown lines.
 
 ## Example
 
 ```toml
-# ~/.config/siap/themes/tokyo-storm.toml (Tokyo Night reference)
+# ~/.config/siap/themes/tokyo-storm.toml (WarGames Tokyo Night reference)
 background = "#0a0f1e"
-panel = "#0d1424"
+# panel reuses the background and tint reuses line: every role is palette-only.
+panel = "#0a0f1e"
 line = "#1e2742"
-tint = "#16213c"
+tint = "#1e2742"
 ink = "#a8b6d4"
 bright = "#d6e2ff"
 ink2 = "#8a9abf"
