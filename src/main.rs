@@ -26,8 +26,9 @@
 //!   (its project view, or ALL when it has no project).
 //!
 //! ```sh
-//! cargo run            # the UI (live taskwarrior reads)
-//! cargo run -- --help  # keys
+//! cargo run               # the UI (live taskwarrior reads)
+//! cargo run -- --help     # keys
+//! cargo run -- --version  # app version
 //! ```
 
 #[allow(dead_code)]
@@ -4611,6 +4612,14 @@ fn fit(s: &str, max: usize) -> String {
     }
 }
 
+fn parse_version_flag() -> bool {
+    std::env::args().skip(1).any(|a| a == "--version")
+}
+
+fn print_version() {
+    println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+}
+
 fn parse_help_flag() -> bool {
     std::env::args()
         .skip(1)
@@ -4620,7 +4629,7 @@ fn parse_help_flag() -> bool {
 fn print_help() {
     println!("siap — taskwarrior TUI");
     println!();
-    println!("Usage: cargo run");
+    println!("Usage: siap [--help | --version]");
     println!();
     println!("Navigation");
     println!("h/j/k/l    move cursor");
@@ -4664,6 +4673,10 @@ fn print_help() {
 // ---------------------------------------------------------------------------
 
 fn main() -> io::Result<()> {
+    if parse_version_flag() {
+        print_version();
+        return Ok(());
+    }
     if parse_help_flag() {
         print_help();
         return Ok(());

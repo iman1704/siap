@@ -401,7 +401,8 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
 ## Example
 
 ```sh
-cargo run            # the UI (live taskwarrior reads; `r` refreshes)
-cargo run -- --help  # keys
-cargo test           # mapping + backend + headless render checks
+cargo run               # the UI (live taskwarrior reads; `r` refreshes)
+cargo run -- --help     # keys
+cargo run -- --version  # app version (`<name> <version>` from `Cargo.toml`)
+cargo test              # mapping + backend + headless render checks
 ```
