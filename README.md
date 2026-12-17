@@ -21,6 +21,11 @@ This taps `iman1704/homebrew-tap` and installs the `siap` binary.
 siap
 ```
 
+On every launch siap checks `$XDG_CONFIG_HOME/siap/themes/example.toml`
+(default `~/.config/siap/themes/example.toml`) and recreates it with the
+Tokyo Night reference if missing, so it is restored after an update.
+Existing files are never overwritten.
+
 ## Local dev run (isolated config + task DB)
 
 Keeps custom `siap.toml`/themes and test tasks inside `./dev/`,

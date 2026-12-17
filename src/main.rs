@@ -4664,6 +4664,7 @@ fn print_help() {
     println!("Themes: $XDG_CONFIG_HOME/siap/themes/<name>.toml (else ~/.config/siap/themes/);");
     println!("     selected via SIAP_THEME or siap.toml `theme`; missing/broken themes");
     println!("     fall back to Tokyo Night with a toast warning.");
+    println!("     Every launch seeds themes/example.toml if missing.");
     println!("Display: siap.toml `hide_empty_projects` / `hide_empty_tags` /");
     println!("     `hide_completed` persist the PROJECTS / TAGS / COMPLETED toggles.");
 }
@@ -4686,6 +4687,10 @@ fn main() -> io::Result<()> {
 }
 
 fn run() -> io::Result<()> {
+    // Every launch keeps a discoverable theme template in the config dir.
+    if let Some(base) = theme::config_dir() {
+        let _ = theme::ensure_example_template(&base);
+    }
     let mut app = App::new();
     // 3.1 + 3.4: register the section UDA on launch, then load live data;
     // failures toast and keep the current list with cursor held by `uuid`.

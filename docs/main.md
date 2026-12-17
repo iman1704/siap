@@ -261,6 +261,9 @@ not a row grid -- carry the structure.
 - Display prefs persist: `hide_empty_projects`, `hide_empty_tags`, and
   `hide_completed` live flat in `siap.toml` and are rewritten on every
   related UI toggle (missing keys default to `false`, `false`, `true`).
+- Every launch checks `themes/example.toml` and recreates it from the built-in
+  Tokyo Night reference when missing (`theme::ensure_example_template`), so a
+  deleted template returns after an update; existing files are never overwritten.
 - No configurable keymap. The palette is configurable (see `docs/theme.md`):
   themes live in `~/.config/siap/themes/<name>.toml` (`$XDG_CONFIG_HOME` honored),
   selected via `SIAP_THEME` then the `theme` key in `~/.config/siap/siap.toml`,
@@ -281,7 +284,8 @@ not a row grid -- carry the structure.
 - `backend` (`src/backend.rs`) — `task` subprocess (`export_pending`,
   `export_completed`, `sync_args` for auto-sync, `run_write` with stderr capture, `ensure_section_uda`).
 - `theme` (`src/theme.rs`) — palette loading/selection (`themes/<name>.toml`,
-  `SIAP_THEME` → `siap.toml` → built-in, `(Theme, Option<warning>)` fallback).
+  `SIAP_THEME` → `siap.toml` → built-in, `(Theme, Option<warning>)` fallback)
+  and per-launch seeding of `themes/example.toml`.
 - `std::io`, `std::time` — terminal setup, event loop, toast expiry.
 - `std::collections` — `HashSet` for multi-select, `HashMap` for project
   colors.

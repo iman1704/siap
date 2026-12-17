@@ -591,13 +591,10 @@ pub fn load() -> (Theme, Option<String>) {
     load_theme(&base, name.as_deref())
 }
 
-/// Complete reference theme matching the Tokyo Night defaults. Used by
-/// `docs/theme.md` and covered by a parse test so docs never drift.
-#[allow(dead_code)]
-pub const EXAMPLE_THEME_TOML: &str = r##"# WarGames Tokyo Night reference (wargames-tokyonight-color-palette.md).
-# Copy to ~/.config/siap/themes/<name>.toml.
+/// Complete reference theme matching the Tokyo Night defaults. Seeded into
+/// the config themes directory on first launch and covered by a parse test.
+pub const EXAMPLE_THEME_TOML: &str = r##"# Theme template
 background = "#0a0f1e"
-# panel reuses the background and tint reuses line: every role is palette-only.
 panel = "#0a0f1e"
 line = "#1e2742"
 tint = "#1e2742"
@@ -614,6 +611,25 @@ orange = "#ffbd5e"
 magenta = "#ff7a9e"
 project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]
 "##;
+
+/// Ensure `<base>/themes/example.toml` exists and holds the reference theme.
+/// Runs on every launch, recreating a missing template after an update or
+/// deletion. Existing files are never overwritten, so user edits survive.
+pub fn ensure_example_template(base: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = base.join("themes");
+    std::fs::create_dir_all(&dir)?;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("example.toml"))
+    {
+        Ok(mut file) => file.write_all(EXAMPLE_THEME_TOML.as_bytes()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -658,6 +674,32 @@ mod tests {
     fn example_theme_parses_to_default() {
         let theme = load_from_str(EXAMPLE_THEME_TOML, "example").expect("example parses");
         assert_eq!(theme, Theme::tokyo_night());
+    }
+
+    #[test]
+    fn example_template_is_seeded_when_missing_without_overwriting() {
+        let base = std::env::temp_dir().join(format!(
+            "siap-theme-template-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ensure_example_template(&base).unwrap();
+        let path = theme_file_path(&base, "example");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE_THEME_TOML);
+
+        // An existing file is a user's theme now: never overwrite it.
+        std::fs::write(&path, "# custom\n").unwrap();
+        ensure_example_template(&base).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# custom\n");
+
+        // Every launch checks again: a deleted template comes back.
+        std::fs::remove_file(&path).unwrap();
+        ensure_example_template(&base).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE_THEME_TOML);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
@@ -759,7 +801,9 @@ mod tests {
         let start = docs.find("```toml").expect("toml block in docs");
         let rest = &docs[start + "```toml".len()..];
         let end = rest.find("```").expect("toml block end in docs");
-        let theme = load_from_str(rest[..end].trim(), "docs").expect("docs example parses");
+        let template = rest[..end].trim();
+        assert_eq!(template, EXAMPLE_THEME_TOML.trim(), "docs match template");
+        let theme = load_from_str(template, "docs").expect("docs example parses");
         assert_eq!(theme, Theme::tokyo_night());
     }
 

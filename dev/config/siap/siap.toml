@@ -5,6 +5,6 @@
 # theme = "catppuccin-mocha"
 # Display prefs (Option A, flat keys). Toggled in-app via the PROJECTS /
 # TAGS headers and the COMPLETED header; the app writes back here.
-hide_empty_projects = true
+hide_empty_projects = false
 hide_empty_tags = false
 hide_completed = true
