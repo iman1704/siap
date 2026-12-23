@@ -35,3 +35,6 @@ spec-update.md
 mockups/
 
 TODO.md
+
+# Claude Code local overrides (personal, not shared)
+/.claude.local.md
