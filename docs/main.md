@@ -226,7 +226,7 @@ not a row grid -- carry the structure.
 - Operations: `s` start/stop, `d` done/undone toggle, `D` delete behind a
   `y/n` confirm, `space` toggle selection, `v` VISUAL range with bulk
   `D/m/d`, `u`/`Ctrl+z` single-level undo, `e` edit directly, `m` section cycle (including no section), `A`/`R`/`X`
-  section prompts, `r` manual refresh, `/` Search, `?` grouped help (`/` then `q` quit), `q` quit (only quits, never closes other surfaces).
+  section prompts, `r` manual refresh, `/` Search, `?` grouped help (`/` then `q` quit; its Sections group lists `A`/`R`/`X`, mirrored by `--help`), `q` quit (only quits, never closes other surfaces).
 - Backend reads/writes cover: `task +PENDING export` and
   `task +COMPLETED export`, section-UDA bootstrap with
   `rc.confirmation=off`, quick-add through `task add`, inspector saves through

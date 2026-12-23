@@ -4655,6 +4655,11 @@ fn print_help() {
     println!("v        range selection");
     println!("m        move selected task");
     println!();
+    println!("Sections");
+    println!("A        add section");
+    println!("R        rename section");
+    println!("X        remove section");
+    println!();
     println!("Search mode");
     println!("Tab/Shift+Tab/Up/Down    move cursor");
     println!("Esc                      return");
@@ -8709,7 +8714,7 @@ fn render_inspector_edit_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
 
 fn render_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
     let w = area.width.saturating_sub(8).clamp(40, 68);
-    let h = 34.min(area.height.saturating_sub(2)).max(12);
+    let h = 36.min(area.height.saturating_sub(2)).max(12);
     let r = Rect::new(
         area.x + area.width.saturating_sub(w) / 2,
         area.y + area.height.saturating_sub(h) / 2,
@@ -8742,6 +8747,11 @@ fn render_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
         "  v        range selection",
         "  m        move selected task",
         "",
+        "  Sections",
+        "  A        add section",
+        "  R        rename section",
+        "  X        remove section",
+        "",
         "  Search mode",
         "  Tab/Shift+Tab/Up/Down    move cursor",
         "  Esc                      return",
@@ -8759,6 +8769,7 @@ fn render_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
                             || l == "  Basic interactions"
                             || l == "  Edit mode"
                             || l == "  Selection"
+                            || l == "  Sections"
                             || l == "  Search mode"
                         {
                             theme.bright
@@ -10139,6 +10150,10 @@ mod smoke {
             "space    select",
             "v        range selection",
             "m        move selected task",
+            "Sections",
+            "A        add section",
+            "R        rename section",
+            "X        remove section",
             "Search mode",
             "Tab/Shift+Tab/Up/Down    move cursor",
             "Esc                      return",
