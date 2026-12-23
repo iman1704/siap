@@ -1,0 +1,17 @@
+# Ayu Dark
+background = "#0f1419"
+panel = "#14191f"
+line = "#2d3640"
+tint = "#253340"
+ink = "#e6e1cf"
+bright = "#ffffff"
+ink2 = "#5c6773"
+dim = "#3e4b59"
+blue = "#36a3d9"
+cyan = "#95e6cb"
+mint = "#b8cc52"
+red = "#ff3333"
+yellow = "#e7c547"
+orange = "#f29718"
+magenta = "#f07178"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]

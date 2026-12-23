@@ -1,0 +1,17 @@
+# Solarized Light
+background = "#fdf6e3"
+panel = "#eee8d5"
+line = "#93a1a1"
+tint = "#eee8d5"
+ink = "#586e75"
+bright = "#586e75"
+ink2 = "#657b83"
+dim = "#839496"
+blue = "#268bd2"
+cyan = "#2aa198"
+mint = "#859900"
+red = "#dc322f"
+yellow = "#b58900"
+orange = "#cb4b16"
+magenta = "#d33682"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]

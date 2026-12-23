@@ -8,3 +8,4 @@
 hide_empty_projects = false
 hide_empty_tags = false
 hide_completed = true
+theme = "solarized-light"

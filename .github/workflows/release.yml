@@ -31,7 +31,7 @@ jobs:
       sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -124,7 +124,7 @@ jobs:
           fi
 
       - name: Check out tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: iman1704/homebrew-tap
           token: ${{ secrets.TAP_GITHUB_TOKEN }}

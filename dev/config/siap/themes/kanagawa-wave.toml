@@ -1,0 +1,17 @@
+# Kanagawa Wave
+background = "#1f1f28"
+panel = "#181820"
+line = "#2a2a37"
+tint = "#363646"
+ink = "#dcd7ba"
+bright = "#dcd7ba"
+ink2 = "#c8c093"
+dim = "#727169"
+blue = "#7e9cd8"
+cyan = "#6a9589"
+mint = "#98bb6c"
+red = "#e46876"
+yellow = "#e6c384"
+orange = "#ffa066"
+magenta = "#957fb8"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]

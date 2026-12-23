@@ -1,0 +1,17 @@
+# Kanagawa Lotus
+background = "#f2ecbc"
+panel = "#dcd5ac"
+line = "#e7dba0"
+tint = "#e4d794"
+ink = "#545464"
+bright = "#43436c"
+ink2 = "#716e61"
+dim = "#8a8980"
+blue = "#4d699b"
+cyan = "#597b75"
+mint = "#6f894e"
+red = "#c84053"
+yellow = "#77713f"
+orange = "#cc6d00"
+magenta = "#b35b79"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]

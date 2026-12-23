@@ -1,0 +1,17 @@
+# Ayu Light
+background = "#fafafa"
+panel = "#ffffff"
+line = "#d9d8d7"
+tint = "#d9d8d7"
+ink = "#5c6773"
+bright = "#5c6773"
+ink2 = "#828c99"
+dim = "#abb0b6"
+blue = "#36a3d9"
+cyan = "#4cbf99"
+mint = "#86b300"
+red = "#ff3333"
+yellow = "#e7c547"
+orange = "#ff6a00"
+magenta = "#a37acc"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]

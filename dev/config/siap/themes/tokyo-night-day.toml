@@ -1,0 +1,17 @@
+# Tokyo Night Day
+background = "#e1e2e7"
+panel = "#c4c8da"
+line = "#b4b5b9"
+tint = "#b7c1e3"
+ink = "#3760bf"
+bright = "#3760bf"
+ink2 = "#6172b0"
+dim = "#8990b3"
+blue = "#2e7de9"
+cyan = "#007197"
+mint = "#587539"
+red = "#f52a65"
+yellow = "#8c6c3e"
+orange = "#b15c00"
+magenta = "#9854f1"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]

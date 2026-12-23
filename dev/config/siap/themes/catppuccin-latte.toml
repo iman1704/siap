@@ -1,0 +1,17 @@
+# Catppuccin Latte
+background = "#eff1f5"
+panel = "#e6e9ef"
+line = "#ccd0da"
+tint = "#bcc0cc"
+ink = "#4c4f69"
+bright = "#4c4f69"
+ink2 = "#5c5f77"
+dim = "#7c7f93"
+blue = "#1e66f5"
+cyan = "#04a5e5"
+mint = "#40a02b"
+red = "#d20f39"
+yellow = "#df8e1d"
+orange = "#fe640b"
+magenta = "#8839ef"
+project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]
