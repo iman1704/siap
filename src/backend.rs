@@ -323,16 +323,6 @@ pub fn build_section_args(uuid: &str, section: &str) -> Vec<String> {
     ]
 }
 
-/// Args for `task <uuid> modify project:<project>`. Pure for testing.
-/// An empty project clears the field, matching the popup save rule.
-pub fn build_project_args(uuid: &str, project: &str) -> Vec<String> {
-    vec![
-        uuid.to_string(),
-        "modify".to_string(),
-        format!("project:{}", project.trim()),
-    ]
-}
-
 /// Args for `task <uuid> modify` with tag diffs only. Pure for testing.
 pub fn build_tag_args(uuid: &str, add: &[String], remove: &[String]) -> Vec<String> {
     let mut args = vec![uuid.to_string(), "modify".to_string()];
@@ -555,10 +545,6 @@ mod tests {
         assert_eq!(
             build_section_args("u1", "Next"),
             vec!["u1", "modify", "siapsection:Next"]
-        );
-        assert_eq!(
-            build_project_args("u1", "work"),
-            vec!["u1", "modify", "project:work"]
         );
         assert_eq!(
             build_tag_args("u1", &["urgent".to_string()], &["old".to_string()]),

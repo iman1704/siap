@@ -75,7 +75,6 @@ pub fn build_delete_args(uuid: &str) -> Vec<String>;
 pub fn build_recur_delete_args(uuid: &str) -> Vec<String>;
 pub fn build_detach_recur_args(uuid: &str) -> Vec<String>;
 pub fn build_section_args(uuid: &str, section: &str) -> Vec<String>;
-pub fn build_project_args(uuid: &str, project: &str) -> Vec<String>;
 pub fn build_tag_args(uuid: &str, add: &[String], remove: &[String]) -> Vec<String>;
 pub fn build_depends_add_args(task_uuid: &str, dep_uuid: &str) -> Vec<String>;
 pub fn build_depends_remove_args(task_uuid: &str, dep_uuid: &str) -> Vec<String>;
@@ -112,8 +111,8 @@ pub fn ensure_section_uda() -> Result<String, String>;
   from one kept occurrence, preserving its UUID and every other field; the
   save path calls it for the selected occurrence and its earlier pending
   siblings.
-- `build_section_args` / `build_project_args` stamp one field via
-  `modify`; `build_tag_args` diffs `+added`/`-removed`.
+- `build_section_args` stamps one section via `modify`;
+  `build_tag_args` diffs `+added`/`-removed`.
 - `build_depends_add_args` uses `depends:<dep>` (add-if-missing) and
   `build_depends_remove_args` uses `depends:-<dep>` (remove-one), so
   surrounding dependencies stay untouched; `depends+=` is avoided

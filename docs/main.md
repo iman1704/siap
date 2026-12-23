@@ -127,8 +127,11 @@ not a row grid -- carry the structure.
   `▾`/`▸` collapse arrow; Search, Inbox, Today, and All stay flat. Section
   headers are cursor stops. `a` on a section header (or a task inside it)
   starts the add box with that section prefilled so the committed task lands
-  there; elsewhere the draft stays unsectioned. `m` moves the cursor task to the next section,
-  then to no section, then wraps (`... Last → no section → First`);
+  there; elsewhere the draft stays unsectioned. `m` moves the cursor task — or,
+  with a selection (`space`/`v`), every selected task, each from its own
+  section — to the next section,
+  then to no section, then wraps (`... Last → no section → First`); `m` never
+  changes projects;
   `A`/`R`/`X` open the inline footer prompt to add, rename, or
   remove empty named sections. Flat views refuse section actions with a hint.
 - Completed tail: a hairline rule and a `COMPLETED n` header at the bottom of

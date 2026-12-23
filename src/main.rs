@@ -3236,54 +3236,6 @@ impl App {
             self.set_toast(format!("deleted {} task(s)", ids.len()));
         }
     }
-    fn bulk_move_project(&mut self) {
-        // Mock project picker: work -> personal -> reading -> work.
-        let ids: Vec<String> = self.selected.iter().cloned().collect();
-        if ids.is_empty() {
-            return;
-        }
-        self.push_undo();
-        if self.uses_backend() {
-            let next_of = |p: &str| match p {
-                "work" => "personal",
-                "personal" => "reading",
-                _ => "work",
-            };
-            let batches: Vec<Vec<String>> = ids
-                .iter()
-                .map(|id| {
-                    let cur = self.task(id).map(|t| t.project.clone()).unwrap_or_default();
-                    backend::build_project_args(id, next_of(&cur))
-                })
-                .collect();
-            if self.backend_commit(
-                &batches,
-                &format!("moved {} task(s)", ids.len()),
-                "move failed",
-            ) {
-                self.selected.clear();
-                self.visual = false;
-            }
-            return;
-        }
-        for id in &ids {
-            if let Some(t) = self
-                .tasks
-                .iter_mut()
-                .find(|t| t.uuid.as_str() == id.as_str())
-            {
-                t.project = match t.project.as_str() {
-                    "work" => "personal".into(),
-                    "personal" => "reading".into(),
-                    _ => "work".into(),
-                };
-            }
-        }
-        self.selected.clear();
-        self.visual = false;
-        self.set_toast(format!("moved {} task(s)", ids.len()));
-        self.sync_projects();
-    }
     /// Retag helper kept for tests; no hotkey binds to it anymore.
     #[allow(dead_code)]
     fn bulk_toggle_tag(&mut self) {
@@ -3438,59 +3390,89 @@ impl App {
         }
     }
 
+    /// The section after `current` in the cycle. The cycle includes the
+    /// unsectioned state: empty -> first section -> ... -> last section ->
+    /// empty (no section).
+    fn next_section(&self, current: &str) -> String {
+        if current.trim().is_empty() {
+            self.sections[0].clone()
+        } else {
+            match self
+                .sections
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case(current))
+            {
+                Some(i) if i + 1 < self.sections.len() => self.sections[i + 1].clone(),
+                Some(_) => String::new(),
+                None => self.sections[0].clone(),
+            }
+        }
+    }
+
+    /// Cycle the section of every selected task (each from its own current
+    /// section), or of the cursor task when nothing is selected. Never
+    /// changes projects.
     fn move_section_forward(&mut self) {
         if self.refuse_section_in_inbox() {
             return;
         }
-        let Some(id) = self.cursor_id() else {
-            return;
+        let had_selection = !self.selected.is_empty();
+        let ids: Vec<String> = if had_selection {
+            self.selected.iter().cloned().collect()
+        } else {
+            match self.cursor_id() {
+                Some(id) => vec![id],
+                None => return,
+            }
         };
         if self.sections.is_empty() {
             self.set_toast("no sections yet · A adds one".into());
             return;
         }
         self.push_undo();
-        let current = self
-            .task(&id)
-            .map(|t| t.section.clone())
-            .unwrap_or_default();
-        // The cycle includes the unsectioned state: empty -> first section
-        // -> ... -> last section -> empty (no section).
-        let next = if current.trim().is_empty() {
-            self.sections[0].clone()
-        } else {
-            match self
-                .sections
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(&current))
-            {
-                Some(i) if i + 1 < self.sections.len() => self.sections[i + 1].clone(),
-                Some(_) => String::new(),
-                None => self.sections[0].clone(),
+        let moves: Vec<(String, String)> = ids
+            .iter()
+            .map(|id| {
+                let current = self.task(id).map(|t| t.section.clone()).unwrap_or_default();
+                (id.clone(), self.next_section(&current))
+            })
+            .collect();
+        let toast = if moves.len() == 1 {
+            if moves[0].1.trim().is_empty() {
+                "moved to no section".to_string()
+            } else {
+                format!("moved to {}", moves[0].1)
             }
-        };
-        let toast = if next.trim().is_empty() {
-            "moved to no section".to_string()
         } else {
-            format!("moved to {next}")
+            format!("moved {} task(s)", moves.len())
         };
         if self.uses_backend() {
-            self.backend_commit(
-                &[backend::build_section_args(&id, &next)],
-                &toast,
-                "section move failed",
-            );
+            let batches: Vec<Vec<String>> = moves
+                .iter()
+                .map(|(id, next)| backend::build_section_args(id, next))
+                .collect();
+            if self.backend_commit(&batches, &toast, "section move failed") && had_selection {
+                self.selected.clear();
+                self.visual = false;
+            }
             return;
         }
-        if let Some(t) = self
-            .tasks
-            .iter_mut()
-            .find(|t| t.uuid.as_str() == id.as_str())
-        {
-            t.section = next.clone();
+        let hold_id = self.cursor_id().unwrap_or_else(|| moves[0].0.clone());
+        for (id, next) in &moves {
+            if let Some(t) = self
+                .tasks
+                .iter_mut()
+                .find(|t| t.uuid.as_str() == id.as_str())
+            {
+                t.section = next.clone();
+            }
         }
         self.sync_sections();
-        self.hold_cursor_on(&id);
+        self.hold_cursor_on(&hold_id);
+        if had_selection {
+            self.selected.clear();
+            self.visual = false;
+        }
         self.set_toast(toast);
     }
 
@@ -4917,13 +4899,7 @@ fn run() -> io::Result<()> {
                 KeyCode::Char('u') => app.undo(),
                 KeyCode::Char('s') => app.single_start_stop(),
                 KeyCode::Char('D') => app.request_delete(),
-                KeyCode::Char('m') => {
-                    if !app.selected.is_empty() {
-                        app.bulk_move_project();
-                    } else {
-                        app.move_section_forward();
-                    }
-                }
+                KeyCode::Char('m') => app.move_section_forward(),
                 KeyCode::Char('/') => app.open_search(),
                 // 3.4: manual refresh picks up external edits; failures
                 // toast and preserve list/selection/cursor.
@@ -5071,11 +5047,7 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             mutated = true;
         }
         KeyCode::Char('m') => {
-            if !app.selected.is_empty() {
-                app.bulk_move_project();
-            } else {
-                app.move_section_forward();
-            }
+            app.move_section_forward();
             mutated = true;
         }
         // 3.4: manual refresh picks up external edits; failures
@@ -9190,7 +9162,7 @@ mod smoke {
         let mut app = backend_app();
         // Section moves live in project views; stamp a project first, then
         // enter the view (entering earlier falls back to All with no rows).
-        seed(&mut app, &["movable", "intake"]);
+        seed(&mut app, &["movable", "intake", "inboxonly"]);
         let id = uuid_of(&app, "movable");
         app.run_backend(&[id.as_str(), "modify", "project:work"])
             .expect("project stamps");
@@ -9212,13 +9184,35 @@ mod smoke {
         app.move_section_forward();
         assert_eq!(app.toast, "moved to Next");
         assert_eq!(app.task(&id).unwrap().section, "Next");
+        // Selected tasks cycle sections together, each from its own
+        // section; projects never change. Stamp `intake` into the view
+        // first (unsectioned, so it lands on the first section).
+        let other = uuid_of(&app, "intake");
+        app.run_backend(&[other.as_str(), "modify", "project:work"])
+            .expect("project stamps");
+        app.refresh_from_backend();
+        app.view = View::Project("work".into());
+        goto(&mut app, &id);
+        app.selected.insert(id.clone());
+        app.selected.insert(other.clone());
+        app.visual = true;
+        app.move_section_forward();
+        assert_eq!(app.toast, "moved 2 task(s)");
+        assert_eq!(app.task(&id).unwrap().section, "", "Next wraps to none");
+        assert_eq!(app.task(&other).unwrap().section, "Now");
+        assert_eq!(app.task(&id).unwrap().project, "work");
+        assert_eq!(app.task(&other).unwrap().project, "work");
+        assert!(app.selected.is_empty(), "bulk section move clears");
+        assert!(!app.visual);
+        assert_eq!(app.cursor_id().as_deref(), Some(id.as_str()));
         // Inbox still refuses section moves without touching the backend.
         app.view = View::Inbox;
-        let inbox_id = uuid_of(&app, "intake");
+        let inbox_id = uuid_of(&app, "inboxonly");
         goto(&mut app, &inbox_id);
+        let before = app.task(&inbox_id).unwrap().section.clone();
         app.move_section_forward();
         assert_eq!(app.toast, "sections live in project views");
-        assert!(app.task(&inbox_id).unwrap().section.is_empty());
+        assert_eq!(app.task(&inbox_id).unwrap().section, before);
     }
 
     #[test]
@@ -9292,11 +9286,6 @@ mod smoke {
         app.selected.insert(b3.clone());
         app.bulk_toggle_tag();
         assert!(!app.task(&b3).unwrap().tags.contains(&"urgent".into()));
-        // Bulk `m` cycles the project per task.
-        app.selected.insert(b3.clone());
-        app.bulk_move_project();
-        assert_eq!(app.task(&b3).unwrap().project, "work");
-        assert_eq!(app.cursor_id().as_deref(), Some(b3.as_str()));
         // Bulk `d` deletes every selected task together.
         app.selected.insert(b3.clone());
         app.selected.insert(b4.clone());
@@ -10111,12 +10100,7 @@ mod smoke {
         );
         app.exit_visual(false);
         assert!(app.selected.is_empty(), "esc cancels VISUAL");
-        // Bulk move/tags/done clear the selection.
-        let rows = app.open_rows();
-        app.selected.insert(rows[0].clone());
-        app.selected.insert(rows[1].clone());
-        app.bulk_move_project();
-        assert!(app.selected.is_empty(), "bulk move clears");
+        // Bulk tags/done clear the selection.
         let rows = app.open_rows();
         app.selected.insert(rows[0].clone());
         app.bulk_toggle_tag();
@@ -12033,6 +12017,38 @@ mod smoke {
         app.move_section_forward();
         assert_eq!(app.task(&inbox_id).unwrap().section, before);
         assert_eq!(app.toast, "sections live in project views");
+    }
+
+    #[test]
+    fn section_move_cycles_selected_tasks_without_touching_project() {
+        let mut app = App::new();
+        app.view = View::Project("work".into());
+        // mock-003 sits in Now, mock-006 in Next.
+        let now_task = mock_uuid(3);
+        let next_task = mock_uuid(6);
+        goto(&mut app, &now_task);
+        app.selected.insert(now_task.clone());
+        app.selected.insert(next_task.clone());
+        app.visual = true;
+
+        // Each selected task advances from its own section.
+        app.move_section_forward();
+        assert_eq!(app.task(&now_task).unwrap().section, "Next");
+        assert_eq!(app.task(&next_task).unwrap().section, "Later");
+        assert_eq!(app.task(&now_task).unwrap().project, "work");
+        assert_eq!(app.task(&next_task).unwrap().project, "work");
+        assert_eq!(app.toast, "moved 2 task(s)");
+        assert!(app.selected.is_empty(), "bulk section move clears");
+        assert!(!app.visual);
+        assert_eq!(app.cursor_id().as_deref(), Some(now_task.as_str()));
+
+        // A single selected task cycles its section, project untouched.
+        app.selected.insert(now_task.clone());
+        app.move_section_forward();
+        assert_eq!(app.task(&now_task).unwrap().section, "Later");
+        assert_eq!(app.task(&now_task).unwrap().project, "work");
+        assert_eq!(app.toast, "moved to Later");
+        assert!(app.selected.is_empty());
     }
 
     #[test]
