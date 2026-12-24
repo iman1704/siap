@@ -1,18 +1,6 @@
-//! Field-aware ranking for the `/` Search view.
-//!
-//! A query is split into whitespace-separated words. Every word must match
-//! at least one task field, but different words may match different fields,
-//! so `nadia work` finds a task whose description says "Reply to Nadia" and
-//! whose project is `work`.
-//!
-//! Each word/field match gets a quality tier (exact, prefix, word-start,
-//! substring, fuzzy) and that quality is multiplied by the field's weight.
-//! The task score is the sum of each word's best field score. Field weights
-//! go description > project > tags > ID, so a strong match in a lower-priority
-//! field can still outrank a weak fuzzy match in a higher-priority one.
-//!
-//! Fuzzy matching stays on `nucleo-matcher` (the same engine as fzf). The
-//! engine's own score orders otherwise-equal fuzzy matches.
+//! Field-aware ranking for the `/` Search view. Overview: `docs/search.md`.
+//! Every query word must match some field (different words may match different
+//! fields); match quality tier × field weight is summed per word.
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
@@ -50,9 +38,7 @@ pub(crate) struct Query {
 }
 
 struct Word {
-    /// Query word, lowercased for the substring/tier checks.
     text: String,
-    /// Original-cased word for the fuzzy engine (it handles case folding).
     pattern: Pattern,
 }
 
@@ -88,7 +74,6 @@ impl Query {
 }
 
 impl Word {
-    /// Best weighted quality across the four fields.
     fn score(&self, doc: &Doc<'_>, matcher: &mut Matcher) -> Option<u32> {
         let mut best = 0;
 

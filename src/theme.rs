@@ -1,13 +1,7 @@
-//! Color theme loading for siap.
-//!
-//! The built-in WarGames Tokyo Night palette is the default; users opt in by creating
-//! `themes/<name>.toml` under the config dir (`~/.config/siap/`, honoring
-//! `XDG_CONFIG_HOME`) and selecting it via `siap.toml` (`theme = "<name>"`)
-//! or the `SIAP_THEME` environment override.
-//!
-//! Parsing is dependency-free on purpose: only the tiny subset we need
-//! (`key = "value"` plus a string array for `project_palette`) is supported,
-//! with strict full-palette validation.
+//! Color theme loading for siap. Overview: `docs/theme.md`.
+//! Selection: `SIAP_THEME` → `siap.toml` `theme` key → built-in Tokyo Night;
+//! files are `themes/<name>.toml` under the config dir. Parsing is a strict,
+//! dependency-free subset (see `docs/theme.md`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,8 +37,7 @@ pub const DEFAULT_PROJECT_ORDER: [&str; 6] =
 /// Number of project palette slots. Fixed: themes validate exactly this many.
 pub const PROJECT_SLOTS: usize = 6;
 
-/// Runtime palette. Every render path reads from here; there are no color
-/// consts elsewhere.
+/// Runtime palette: every render path reads from here; no color consts elsewhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub background: Color,
@@ -66,9 +59,8 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// WarGames Tokyo Night defaults. Every role resolves to a color from
-    /// `wargames-tokyonight-color-palette.md`; `panel` repeats the background
-    /// and `tint` repeats `line`, keeping the built-in theme palette-only.
+    /// WarGames Tokyo Night defaults; `panel` repeats the background and `tint`
+    /// repeats `line`, keeping the built-in palette-only.
     pub fn tokyo_night() -> Self {
         let blue = Color::Rgb(61, 169, 255);
         let mint = Color::Rgb(92, 255, 198);
@@ -96,7 +88,6 @@ impl Theme {
         }
     }
 
-    /// Look up a role by its theme-file name.
     pub fn role(&self, name: &str) -> Option<Color> {
         match name {
             "background" => Some(self.background),
@@ -358,8 +349,8 @@ pub fn load_from_str(text: &str, theme_name: &str) -> Result<Theme, String> {
     Ok(theme)
 }
 
-/// Resolve the config base dir (`.../siap`) from explicit values.
-/// Pure for unit testing; see [`config_dir`] for the env version.
+/// Resolve the config base dir (`.../siap`) from explicit values; see
+/// [`config_dir`] for the env version.
 pub fn config_dir_from_parts(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     if let Some(xdg) = xdg.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(xdg).join("siap"));
@@ -379,13 +370,12 @@ pub fn config_dir() -> Option<PathBuf> {
     )
 }
 
-/// Theme file path for `<base>/themes/<name>.toml`.
 pub fn theme_file_path(base: &Path, name: &str) -> PathBuf {
     base.join("themes").join(format!("{name}.toml"))
 }
 
-/// Display prefs stored flat in `siap.toml` (Option A).
-/// Missing keys fall back to defaults: empty sections shown, COMPLETED hidden.
+/// Display prefs stored flat in `siap.toml`. Missing keys fall back to
+/// defaults: empty sections shown, COMPLETED hidden.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayPrefs {
     pub hide_empty_projects: bool,
@@ -578,7 +568,6 @@ pub fn load_theme(base: &Path, name_opt: Option<&str>) -> (Theme, Option<String>
     }
 }
 
-/// Load with the real environment and config dir.
 pub fn load() -> (Theme, Option<String>) {
     let env_val = std::env::var("SIAP_THEME").ok();
     let Some(base) = config_dir() else {
@@ -595,8 +584,8 @@ pub fn load() -> (Theme, Option<String>) {
     load_theme(&base, name.as_deref())
 }
 
-/// Complete reference theme matching the Tokyo Night defaults. Seeded into
-/// the config themes directory on first launch and covered by a parse test.
+/// Complete reference theme matching the Tokyo Night defaults, seeded into the
+/// config themes dir on first launch.
 pub const EXAMPLE_THEME_TOML: &str = r##"# Theme template
 background = "#0a0f1e"
 panel = "#0a0f1e"
@@ -616,9 +605,8 @@ magenta = "#ff7a9e"
 project_palette = ["blue", "mint", "yellow", "magenta", "cyan", "orange"]
 "##;
 
-/// Ensure `<base>/themes/example.toml` exists and holds the reference theme.
-/// Runs on every launch, recreating a missing template after an update or
-/// deletion. Existing files are never overwritten, so user edits survive.
+/// Ensure `<base>/themes/example.toml` exists. Runs every launch (recreates a
+/// missing template after an update); existing files are never overwritten.
 pub fn ensure_example_template(base: &Path) -> std::io::Result<()> {
     use std::io::Write;
 

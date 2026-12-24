@@ -1,8 +1,6 @@
-//! taskwarrior CLI backend skeleton.
-//!
-//! Reads and writes live tasks through the `task` subprocess. All commands
-//! inherit the process environment so `TASKDATA`/`TASKRC` overrides keep
-//! tests off live data.
+//! Taskwarrior CLI backend: live tasks via the `task` subprocess.
+//! Overview: `docs/backend.md`. Commands inherit the environment, so
+//! `TASKDATA`/`TASKRC` overrides keep tests off live data.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,7 +8,7 @@ use std::process::Command;
 /// Resolve the task data directory without touching the environment.
 ///
 /// `taskdata` is the `TASKDATA` override when present; otherwise fall back
-/// to the conventional `~/.task` location. Pure for unit testing.
+/// to the conventional `~/.task` location.
 pub fn resolve_data_dir(taskdata: Option<String>) -> PathBuf {
     match taskdata {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -32,15 +30,9 @@ fn task_command(args: &[&str]) -> Command {
     cmd
 }
 
-/// Run a `task` write command, capturing stderr for toasts.
-///
-/// Returns `Ok(stdout)` on success, `Err(stderr)` on failure. Stderr is
-/// preferred; when empty, stdout or the status code is used so failures
-/// always explain themselves.
-///
-/// Uses per-command `TASKDATA`/`TASKRC` overrides when given so tests can
-/// isolate without mutating process env; otherwise inherits the process
-/// environment (production live data or caller-set `TASKDATA`).
+/// Run a `task` write command: `Ok(stdout)` on success, `Err(stderr)` on
+/// failure (stdout/status when stderr is empty, so failures always explain
+/// themselves). Per-command `TASKDATA`/`TASKRC` overrides isolate tests.
 pub fn run_write_with_env(
     args: &[&str],
     taskdata: Option<&Path>,
@@ -71,17 +63,14 @@ pub fn run_write(args: &[&str]) -> Result<String, String> {
     run_write_with_env(args, None, None)
 }
 
-/// Args for the open-rows export (`+PENDING`). Pure for testing without live data.
 pub fn pending_args() -> Vec<String> {
     vec!["+PENDING".into(), "export".into()]
 }
 
-/// Args for the completed-tail export (`+COMPLETED`). Pure for testing.
 pub fn completed_args() -> Vec<String> {
     vec!["+COMPLETED".into(), "export".into()]
 }
 
-/// Args for `task sync`. Pure for testing without live data.
 pub fn sync_args() -> Vec<String> {
     vec!["sync".into()]
 }
@@ -100,7 +89,6 @@ pub fn export_completed() -> Result<String, String> {
     run_write(&refs)
 }
 
-/// Args to register the section UDA as a string, bypassing any prompt.
 pub fn section_uda_args() -> Vec<String> {
     vec![
         "rc.confirmation=off".to_string(),
@@ -110,13 +98,10 @@ pub fn section_uda_args() -> Vec<String> {
     ]
 }
 
-/// Register the section UDA as a string type.
-///
-/// The concrete name is `siapsection` (no dot): taskwarrior 3.5 treats a
-/// dotted `siap.section` attribute as description text, so the dotted
-/// spec example is unusable as a live attribute. Reads still accept the
-/// dotted keys as fixtures. Registration is non-interactive so launch
-/// never waits on a confirmation prompt.
+/// Register the section UDA as a string type, non-interactively (launch must
+/// never wait on a prompt). The name is `siapsection` (no dot): taskwarrior 3.5
+/// treats dotted `siap.section` as description text; reads still accept the
+/// dotted keys as fixtures.
 pub fn ensure_section_uda() -> Result<String, String> {
     let args = section_uda_args();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -130,15 +115,10 @@ pub fn is_recur_cleared(recur: &str) -> bool {
     r.is_empty() || r.eq_ignore_ascii_case("none") || r.eq_ignore_ascii_case("no recurrence")
 }
 
-/// Args for `task add` from quick-add fields. Pure for unit testing.
-///
-/// Skips empty project/due, skips priority when `None` (absent renders
-/// P3), adds `+tag` per tag, stamps `siapsection:` when the draft carries a
-/// `siapsection:` when the draft carries a
-/// section (from `a` on a section context). `depends` carries
-/// blocking UUIDs as one `depends:u1,u2` attribute so the create stays
-/// a single write. `recur` is skipped when cleared, otherwise sent as
-/// one `recur:<value>` attribute (taskwarrior requires a due date).
+/// `task add` args from quick-add fields: empty project/due skipped, priority
+/// skipped when `None`, one `+tag` per tag, `siapsection:` stamped when the
+/// draft carries a section, `depends:u1,u2` as one attribute, `recur:` skipped
+/// when cleared.
 #[allow(clippy::too_many_arguments)] // add fields travel together; grouping adds noise.
 pub fn build_add_args(
     desc: &str,
@@ -188,10 +168,8 @@ pub fn build_add_args(
     args
 }
 
-/// Args for `task <uuid> modify` from popup fields. Pure for testing.
-///
-/// Always sets description/project/due/priority/recur/section so clears
-/// persist; tags are diffed (`+added`/`-removed`) from old to new.
+/// `task <uuid> modify` args from popup fields: always sets description/project/
+/// due/priority/recur/section so clears persist; tags diffed (`+added`/`-removed`).
 #[allow(clippy::too_many_arguments)] // popup fields travel together; grouping adds noise.
 pub fn build_modify_args(
     uuid: &str,
@@ -248,22 +226,18 @@ pub fn build_modify_args(
     args
 }
 
-/// Args for `task <uuid> start`. Pure for unit testing.
 pub fn build_start_args(uuid: &str) -> Vec<String> {
     vec![uuid.to_string(), "start".to_string()]
 }
 
-/// Args for `task <uuid> stop`. Pure for unit testing.
 pub fn build_stop_args(uuid: &str) -> Vec<String> {
     vec![uuid.to_string(), "stop".to_string()]
 }
 
-/// Args for `task <uuid> done`. Pure for unit testing.
 pub fn build_done_args(uuid: &str) -> Vec<String> {
     vec![uuid.to_string(), "done".to_string()]
 }
 
-/// Args for `task <uuid> modify status:pending` (undone). Pure for testing.
 pub fn build_undone_args(uuid: &str) -> Vec<String> {
     vec![
         uuid.to_string(),
@@ -272,14 +246,12 @@ pub fn build_undone_args(uuid: &str) -> Vec<String> {
     ]
 }
 
-/// Args for `task rc.confirmation=no undo`. Pure for testing.
 pub fn build_undo_args() -> Vec<String> {
     vec!["rc.confirmation=no".to_string(), "undo".to_string()]
 }
 
-/// Args for `task <uuid> delete` with the confirmation bypass first.
-/// The UI already confirms via its own `y/n` modal, so the subprocess
-/// must never prompt (it has no stdin under `output()`).
+/// The UI confirms via its own `y/n` modal, so the subprocess must never
+/// prompt (it has no stdin under `output()`).
 pub fn build_delete_args(uuid: &str) -> Vec<String> {
     vec![
         "rc.confirmation=no".to_string(),
@@ -288,10 +260,9 @@ pub fn build_delete_args(uuid: &str) -> Vec<String> {
     ]
 }
 
-/// Args deleting a recurring template or one of its pending occurrences
-/// without cascading to the other occurrences. `recurrence.confirmation=no`
-/// answers "no" to taskwarrior's "delete all pending recurrences?" prompt;
-/// the caller deletes the remaining occurrences explicitly.
+/// Delete a recurring template or one occurrence without cascading.
+/// `recurrence.confirmation=no` answers taskwarrior's "delete all pending
+/// recurrences?" prompt; the caller deletes the rest explicitly.
 pub fn build_recur_delete_args(uuid: &str) -> Vec<String> {
     vec![
         "rc.confirmation=no".to_string(),
@@ -314,7 +285,6 @@ pub fn build_detach_recur_args(uuid: &str) -> Vec<String> {
     ]
 }
 
-/// Args for `task <uuid> modify siapsection:<section>`. Pure for testing.
 pub fn build_section_args(uuid: &str, section: &str) -> Vec<String> {
     vec![
         uuid.to_string(),
@@ -323,7 +293,6 @@ pub fn build_section_args(uuid: &str, section: &str) -> Vec<String> {
     ]
 }
 
-/// Args for `task <uuid> modify` with tag diffs only. Pure for testing.
 pub fn build_tag_args(uuid: &str, add: &[String], remove: &[String]) -> Vec<String> {
     let mut args = vec![uuid.to_string(), "modify".to_string()];
     for tag in add {
@@ -341,8 +310,8 @@ pub fn build_tag_args(uuid: &str, add: &[String], remove: &[String]) -> Vec<Stri
     args
 }
 
-/// Args for native blocking: `task <task> modify depends:<dep>`.
-/// Add-if-missing, so other dependencies stay untouched. Pure for testing.
+/// Native blocking (`task <task> modify depends:<dep>`), add-if-missing so
+/// other dependencies stay untouched.
 pub fn build_depends_add_args(task_uuid: &str, dep_uuid: &str) -> Vec<String> {
     vec![
         task_uuid.to_string(),
@@ -351,19 +320,16 @@ pub fn build_depends_add_args(task_uuid: &str, dep_uuid: &str) -> Vec<String> {
     ]
 }
 
-/// Args for `task <uuid> annotate <text>`. Pure for testing.
 pub fn build_annotate_args(uuid: &str, text: &str) -> Vec<String> {
     vec![uuid.to_string(), "annotate".to_string(), text.to_string()]
 }
 
-/// Args for `task <uuid> denotate <text>`. Pure for testing.
 /// Taskwarrior matches the annotation by its exact description text.
 pub fn build_denotate_args(uuid: &str, text: &str) -> Vec<String> {
     vec![uuid.to_string(), "denotate".to_string(), text.to_string()]
 }
 
-/// Args removing one link: `task <task> modify depends:-<dep>`.
-/// Removes only that link. Pure for testing.
+/// Remove one link only (`task <task> modify depends:-<dep>`).
 pub fn build_depends_remove_args(task_uuid: &str, dep_uuid: &str) -> Vec<String> {
     vec![
         task_uuid.to_string(),

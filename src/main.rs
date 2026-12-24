@@ -1,35 +1,5 @@
-//! siap — opinionated taskwarrior TUI.
-//!
-//! E-hybrid UI styled from `wargames-tokyonight-color-palette.md` and
-//! shaped by `openspec/changes/siap-v2` plus `spec-update.md`:
-//!
-//! - A left sidebar holds navigation: Inbox / Today / All plus one row
-//!   per project and one row per tag, each with a live count, plus an
-//!   ACTIVE timer box (`Tab` cycles the running task). The PROJECTS and
-//!   TAGS headers are cursor stops that toggle hiding empty rows for
-//!   their section. The slim header names the view (`TASKS / ALL`) with
-//!   open/due/active/sync totals. Search lives on `/` instead of a
-//!   sidebar row.
-//! - Single-line task table (ID TASK PROJECT DUE URG) with an `ALL`
-//!   header, shorthand due labels (`12D OVR`, `TODAY`, `TMRW`, `HH·MM`), and an
-//!   inverted selected row; active tasks keep a mint ▶ marker.
-//! - Tag views are flat urgency-sorted lists like ALL (no section
-//!   headers), with the dimmed COMPLETED tail filtered to the same tag.
-//! - Completed work sits dimmed at the bottom behind a rule, adapted to the table.
-//! - The list header stays fixed while task rows scroll; `Enter` opens a
-//!   read-only split inspector that follows the list/sidebar cursor, and
-//!   `e` jumps straight into its EDIT property menu without opening VIEW
-//!   first. Narrow terminals show only the focused pane (sidebar when it
-//!   owns the keys, else the inspector over the list); below 30x14 a
-//!   centered "Not enough space" error replaces the UI. Search never
-//!   opens the inspector: `Enter` jumps to the highlighted task instead
-//!   (its project view, or ALL when it has no project).
-//!
-//! ```sh
-//! cargo run               # the UI (live taskwarrior reads)
-//! cargo run -- --help     # keys
-//! cargo run -- --version  # app version
-//! ```
+//! siap — opinionated Taskwarrior TUI: tabbed task list with a task inspector.
+//! Overview: `docs/main.md`.
 
 #[allow(dead_code)]
 mod backend;
@@ -64,11 +34,8 @@ use ratatui::{
 };
 
 // ---------------------------------------------------------------------------
-// theme — Tokyo Night // WOPR (WarGames Edition), overridable at launch
+// theme — palette lives in `theme::Theme` (src/theme.rs), loaded once into `App`
 // ---------------------------------------------------------------------------
-// The palette lives in `theme::Theme` (see `src/theme.rs` + `docs/theme.md`).
-// `App` owns one `Theme` loaded from `themes/<name>.toml`; render paths read
-// `app.theme.*` (or a `&Theme` param) — there are no color consts anymore.
 
 use theme::Theme;
 
@@ -83,10 +50,8 @@ fn project_preferred_slot(name: &str) -> usize {
     (hash % theme::PROJECT_SLOTS as u64) as usize
 }
 
-/// Assign each sorted project a distinct palette color. The preferred slot
-/// comes from a stable hash; collisions walk forward to the next free slot
-/// in sorted order so the current set is unique and stable across refreshes.
-/// Colors follow the active theme's palette order.
+/// Assign each sorted project a distinct palette color: preferred slot by stable
+/// hash, collisions walk forward to the next free slot in sorted order.
 fn build_project_colors(projects: &[String], theme: &Theme) -> HashMap<String, Color> {
     let palette = theme.project_palette;
     let mut out = HashMap::new();
@@ -223,8 +188,6 @@ fn parse_task_datetime(iso: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Local calendar date of an export timestamp under an explicit offset.
-///
-/// Pure for unit testing Kuching (+8h) against UTC edge cases.
 #[allow(dead_code)] // live wiring lands in 3.x refresh
 fn export_date_in_offset(iso: &str, offset_secs: i32) -> Option<NaiveDate> {
     let utc = parse_task_datetime(iso)?;
@@ -286,30 +249,19 @@ fn format_due_label(raw: Option<&str>, now: DateTime<Local>) -> String {
     date.format("%Y-%m-%d").to_string()
 }
 
-/// Current time as a `task export` timestamp for mock `start` values.
 fn now_export_iso() -> String {
     Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// `task export` timestamp `mins` minutes in the past (mock `start` ages).
 fn mock_start_iso(mins_ago: i64) -> String {
     (Utc::now() - chrono::Duration::minutes(mins_ago))
         .format("%Y%m%dT%H%M%SZ")
         .to_string()
 }
 
-/// Countdown text + color for the ACTIVE box from a `task export` `due`
-/// timestamp. Returns `None` when the task has no due date so the timer
-/// line is omitted. Uses the alternative compact format.
-///
-/// - Future: `in X days, Y hrs` (>24h), `in X hrs, Y mins` (1h–24h),
-///   `in X mins, Y secs` (1m–59m), `in Y secs` (<1m).
-/// - Within 30s after the due time: `Due now`.
-/// - Past: `-X days, Y hrs` (>24h), `-X hrs, Y mins` (1h–24h),
-///   `-X mins, Y secs` (1m–59m), `-Y secs` (<1m).
-/// - Color: red (`#D32F2F`) when 1d or less (incl. overdue), yellow
-///   (`#F57C00`) when more than 1d but less than 7d, green (`#388E3C`)
-///   for longer.
+/// Countdown text + color for the ACTIVE box; `None` without a due date (line omitted).
+/// Bands: days > hrs > mins > secs; `Due now` within 30s after due; negative past due.
+/// Color (fixed, not themed): red at ≤1d incl. overdue, yellow <7d, green longer.
 fn format_active_countdown(due_raw: Option<&str>, now: DateTime<Local>) -> Option<(String, Color)> {
     let raw = due_raw.map(str::trim).filter(|s| !s.is_empty())?;
     let due_utc = parse_task_datetime(raw)?;
@@ -724,12 +676,9 @@ fn export_str(v: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-/// Section value from export JSON with display-without-write fallback.
-///
-/// A missing or empty `siapsection` means unsectioned: project views render
-/// it as a flat list above the section headers, and the value is written
-/// only on an explicit move or section edit, never backfilled on read.
-/// Dotted keys stay as fixture fallbacks (task 3.5 rejects dotted UDAs).
+/// Section from export JSON. Missing/empty means unsectioned, never written back
+/// on read — only an explicit move/edit writes it. Dotted keys are fixture
+/// fallbacks (taskwarrior 3.5 rejects dotted UDAs).
 #[allow(dead_code)] // live wiring lands in 3.x refresh
 fn export_section(v: &serde_json::Value) -> String {
     for key in ["siapsection", "siap.section", "uda.siap.section"] {
@@ -762,8 +711,7 @@ fn export_depends(v: &serde_json::Value) -> Vec<String> {
     }
 }
 
-/// Annotations from an export value: one entry per `annotations[]` item
-/// with its `entry` timestamp and `description` text. Empty when none.
+/// Annotations from export JSON: `entry` timestamp + `description` text per item.
 #[allow(dead_code)] // live wiring lands in 3.x refresh
 fn export_annotations(v: &serde_json::Value) -> Vec<Annotation> {
     match v.get("annotations") {
@@ -947,18 +895,14 @@ impl View {
 // popup — read-only VIEW by default, e enters EDIT
 // ---------------------------------------------------------------------------
 
-/// Sidebar sections whose empty rows can be hidden. Each section owns a
-/// session-only toggle, reached by moving the sidebar cursor onto the
-/// section header and pressing `Enter`.
+/// Sidebar sections with a hide-empty toggle (session-only, via `Enter` on the header).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SidebarToggle {
     Projects,
     Tags,
 }
 
-/// One sidebar cursor stop: a selectable view row, or a section-header
-/// button that filters its section (not a view, so it never switches the
-/// current view).
+/// One sidebar cursor stop: a view row, or a section-header button (not a view).
 #[derive(Clone, Debug, PartialEq)]
 enum SidebarRow {
     View(View),
@@ -971,11 +915,8 @@ enum PopupMode {
     Edit,
 }
 
-/// Draft edits for the popup. VIEW is read-only and follows the list/sidebar;
-/// `e` switches to EDIT, a property menu of seven values plus an annotations
-/// row. In EDIT, `j/k` highlight, Enter edits a value, Enter saves it and
-/// returns to the menu, Esc discards the value, and Esc on the menu returns
-/// to VIEW. `BLOCKED BY` / `BLOCKS` stay in VIEW.
+/// Popup drafts: VIEW follows the cursor task; EDIT is a property menu (seven
+/// fields + annotations row) with per-field value sub-state.
 struct Popup {
     task_id: String,
     /// EDIT highlight: 0..=F_RECUR edit values, F_ANNOTATIONS opens notes.
@@ -995,22 +936,16 @@ struct Popup {
     tags: String,
     depends: String,
     recur: String,
-    /// New-annotation draft typed in the notes sub-mode.
     annotation_draft: String,
     /// Char caret inside `annotation_draft`.
     annotation_cursor: usize,
-    /// Selected existing annotation for `[`/`]` + `D` delete.
     annotation_idx: usize,
-    /// True while the annotation draft owns typing (notes sub-mode).
     annotating: bool,
     dirty: bool,
 }
 
-/// Field index shared by keyboard, render, and suggestions.
-///
-/// `status` stays read-only (no field index);
-/// `annotations` is a menu row that opens the note sub-mode;
-/// `BLOCKED BY` / `BLOCKS` live in VIEW only.
+/// Field indexes shared by keyboard/render/suggestions. `status` has none
+/// (read-only); BLOCKED BY/BLOCKS are VIEW-only.
 const F_DESC: usize = 0;
 const F_PROJECT: usize = 1;
 const F_DUE: usize = 2;
@@ -1034,11 +969,8 @@ fn field_label(i: usize) -> &'static str {
     }
 }
 
-/// Shared contextual-input language for the add box and the popup editor.
-/// Both surfaces render the same grey `e.g.` empty states (except the
-/// fixed-list `depends`/`recur` pickers, which take no text), the same explicit
-/// clear rows, and the same visible suggestion cap; only the key handling
-/// differs (add-box filters vs editor draft text).
+/// Shared input conventions for add box and popup editor (grey `e.g.` empties,
+/// clear rows, suggestion cap); only key handling differs.
 const CTX_SUGGEST_CAP: usize = 5;
 const CTX_CLEAR_PROJECT: &str = "no project";
 const CTX_CLEAR_TAGS: &str = "no tags";
@@ -1049,12 +981,11 @@ const CTX_EXAMPLE_PROJECT: &str = "e.g. work";
 const CTX_EXAMPLE_TAGS: &str = "e.g. work, urgent";
 const CTX_EXAMPLE_DUE: &str = "e.g. 2026-11-20";
 
-/// Sentinel for "no suggestion highlighted" in EDIT. `Enter` saves the
-/// current draft untouched; moving through the picker selects a row first.
+/// Sentinel for no highlighted suggestion: `Enter` saves the draft untouched.
 const NO_SUGGEST: usize = usize::MAX;
 
-/// Fixed recurrence presets offered in both surfaces. `taskwarrior`
-/// accepts durations, but the UI stays to these plus an explicit clear.
+/// Fixed recurrence presets for both surfaces: taskwarrior accepts durations,
+/// but the UI offers only these plus an explicit clear.
 fn recur_presets() -> Vec<String> {
     vec![
         "daily".into(),
@@ -1076,10 +1007,9 @@ fn is_missing_task_error(err: &str) -> bool {
     err.to_lowercase().contains("no tasks specified")
 }
 
-/// Split the open occurrences of one recurring template around `selected`.
-/// Earlier occurrences are kept and detached; later ones are deleted with
-/// the template. Equal or missing due dates count as later so cleanup never
-/// keeps an ambiguous duplicate.
+/// Split one recurring template's open occurrences around `selected`: earlier
+/// ones are kept and detached, later ones deleted with the template. Equal or
+/// missing due dates count as later, so cleanup never keeps an ambiguous duplicate.
 fn split_recurring_siblings(
     tasks: &[Task],
     selected: &Task,
@@ -1218,8 +1148,6 @@ impl Popup {
             ..Self::open(app, t)
         };
     }
-    /// Switch the open inspector into EDIT with the first property selected.
-    /// The main list/sidebar yield their keys until EDIT exits.
     fn enter_edit(&mut self) {
         self.mode = PopupMode::Edit;
         self.editing = false;
@@ -1238,7 +1166,6 @@ impl Popup {
         }
         self.edit_cursor = self.field_len(self.field);
     }
-    /// Length of a field in chars (cursor clamps to this).
     fn field_len(&self, field: usize) -> usize {
         popup_field_text(self, field).chars().count()
     }
@@ -1251,12 +1178,10 @@ impl Popup {
     }
 }
 
-/// Project cache, already derived from task data and sorted.
 fn all_projects(app: &App) -> Vec<String> {
     app.projects.clone()
 }
 
-/// Unique tags across all tasks, sorted.
 fn all_tags(app: &App) -> Vec<String> {
     let mut set = HashSet::new();
     for t in &app.tasks {
@@ -1273,9 +1198,8 @@ fn due_presets() -> Vec<String> {
     vec!["today".into(), "tomorrow".into(), CTX_CLEAR_DATE.into()]
 }
 
-/// Last in-progress token of a comma/space-separated tag field.
-/// Used for filtering and for Tab/Enter completion so `leet` completes to
-/// `leetcode` instead of appending both.
+/// Last in-progress token of a comma/space-separated tag field, so `leet`
+/// completes to `leetcode` instead of appending both.
 fn tag_last_token(tags: &str) -> String {
     if tags.is_empty() || tags.ends_with(',') || tags.ends_with(' ') {
         return String::new();
@@ -1286,8 +1210,8 @@ fn tag_last_token(tags: &str) -> String {
         .to_string()
 }
 
-/// Apply a tag suggestion by replacing the in-progress last token.
-/// `work, leet` + `leetcode` → `work, leetcode`; `leet` → `leetcode`.
+/// Apply a tag suggestion by replacing the in-progress last token
+/// (`work, leet` + `leetcode` → `work, leetcode`).
 fn apply_tag_pick(current: &str, pick: &str) -> String {
     if current.trim().is_empty() {
         return pick.to_string();
@@ -1299,7 +1223,6 @@ fn apply_tag_pick(current: &str, pick: &str) -> String {
         }
         return format!("{base}, {pick}");
     }
-    // Replace the last token, preserving its separator.
     let bytes = current.as_bytes();
     let mut sep_pos: Option<usize> = None;
     for (i, b) in bytes.iter().enumerate() {
@@ -1310,13 +1233,11 @@ fn apply_tag_pick(current: &str, pick: &str) -> String {
     match sep_pos {
         None => pick.to_string(),
         Some(pos) => {
-            // Include the separator run (`, ` or spaces) in the prefix.
             let mut end = pos + 1;
             while end < current.len()
                 && (current.as_bytes()[end] == b',' || current.as_bytes()[end] == b' ')
             {
-                // Keep only the last separator shape: normalize to ", " for
-                // commas, " " otherwise.
+                // Keep only the last separator shape: ", " for commas, " " otherwise.
                 end += 1;
             }
             let raw_sep = &current[pos..end];
@@ -1437,10 +1358,8 @@ fn parse_depends_uuids(app: &App, draft: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// True when linking `task_id` to `new_deps` would close a dependency cycle.
-/// Follows existing `depends` edges from each candidate: if `task_id` is
-/// reachable, the new link loops back (covers direct, mutual, and longer
-/// transitive chains).
+/// True when linking `task_id` to `new_deps` would close a dependency cycle
+/// (direct, mutual, or transitive, via existing `depends` edges).
 fn creates_cycle(tasks: &[Task], task_id: &str, new_deps: &[String]) -> bool {
     for dep in new_deps {
         let mut stack = vec![dep.clone()];
@@ -1460,9 +1379,8 @@ fn creates_cycle(tasks: &[Task], task_id: &str, new_deps: &[String]) -> bool {
     false
 }
 
-/// Dropdown candidates: open tasks excluding self, scoped to the same project
-/// (empty matches empty, so no-project tasks never see project tasks).
-/// Sorted by short ID, UUID fallback last.
+/// Dropdown candidates: open tasks except self, scoped to the same project
+/// (empty matches empty), sorted by short ID with UUID fallback last.
 fn depends_candidates<'a>(app: &'a App, self_uuid: &str) -> Vec<&'a Task> {
     let project = app
         .task(self_uuid)
@@ -1482,12 +1400,10 @@ fn depends_candidates<'a>(app: &'a App, self_uuid: &str) -> Vec<&'a Task> {
     out
 }
 
-/// One dropdown row: `ID  description…`, desc truncated to fit the modal.
 fn depends_suggestion_text(t: &Task) -> String {
     format!("{}  {}", task_id_display(t), fit(&t.desc, 36))
 }
 
-/// Leading ID token of a `depends` suggestion row (`12  desc…` → `12`).
 fn depends_suggestion_id(row: &str) -> String {
     row.split_whitespace()
         .next()
@@ -1495,9 +1411,8 @@ fn depends_suggestion_id(row: &str) -> String {
         .to_string()
 }
 
-/// Contextual suggestions for the focused EDIT field, filtered by
-/// what is already typed. Tags filter by the in-progress last token.
-/// Powers the inline dropdown under the input.
+/// Contextual suggestions for the focused EDIT field, filtered by typed text
+/// (tags by in-progress token).
 fn popup_suggestions(app: &App, p: &Popup) -> Vec<String> {
     if p.field == F_DEPENDS {
         let draft_ids: Vec<String> = parse_depends_tokens(&p.depends);
@@ -1583,7 +1498,6 @@ enum AddFocus {
 #[derive(Clone, Debug)]
 struct AddDraft {
     desc: String,
-    /// Char caret inside `desc`.
     desc_cursor: usize,
     tags: Vec<String>,
     due: String,
@@ -1596,7 +1510,6 @@ struct AddDraft {
     recur: String,
     focus: AddFocus,
     filter: String,
-    /// Char caret inside the focused picker's `filter`.
     filter_cursor: usize,
     picker: usize,
 }
@@ -1621,21 +1534,18 @@ impl AddDraft {
         }
     }
 
-    /// Fresh draft prefilled with the section under the cursor, so `a` on a
-    /// section header (or a task inside one) creates the task there.
+    /// Fresh draft prefilled with the section under the cursor.
     fn fresh_in_section(section: String) -> Self {
         let mut draft = Self::fresh();
         draft.section = section;
         draft
     }
 
-    /// Clear the picker filter and park its caret at the start.
     fn clear_filter(&mut self) {
         self.filter.clear();
         self.filter_cursor = 0;
     }
 
-    /// Clear the description and park its caret at the start.
     fn clear_desc(&mut self) {
         self.desc.clear();
         self.desc_cursor = 0;
@@ -1654,14 +1564,13 @@ enum SectionPromptKind {
 struct SectionPrompt {
     kind: SectionPromptKind,
     buffer: String,
-    /// Char caret inside `buffer`.
     cursor: usize,
     /// Section the rename applies to (`Rename` only).
     old_section: Option<String>,
 }
 
-/// Footer text before the typed section name, shared by the hint line and
-/// the caret placement so the two never drift apart.
+/// Footer text before the typed section name; shared by hint line and caret
+/// placement so the two never drift apart.
 fn section_prompt_prefix(p: &SectionPrompt) -> String {
     let action = match p.kind {
         SectionPromptKind::Add => "ADD SECTION",
@@ -1674,10 +1583,7 @@ fn section_prompt_prefix(p: &SectionPrompt) -> String {
     }
 }
 
-/// Dropdown candidates for the add-box `depends` picker: open tasks in
-/// the same project as the draft (empty matches empty, so no-project
-/// drafts never see project tasks). Sorted by short ID, UUID fallback
-/// last — the same order as the popup picker.
+/// Add-box `depends` candidates: same project scoping and order as the popup picker.
 fn add_depends_candidates<'a>(app: &'a App, project: &str) -> Vec<&'a Task> {
     let mut out: Vec<&Task> = app
         .tasks
@@ -1693,7 +1599,6 @@ fn add_depends_candidates<'a>(app: &'a App, project: &str) -> Vec<&'a Task> {
     out
 }
 
-/// Unique hint list for whichever add picker currently has focus.
 fn add_suggestions(app: &App, draft: &AddDraft) -> Vec<String> {
     if draft.focus == AddFocus::Depends {
         let cands = add_depends_candidates(app, draft.project.as_str());
@@ -1756,12 +1661,10 @@ fn add_can_remove(draft: &AddDraft) -> bool {
     }
 }
 
-/// Add-box pickers that own a text filter (and therefore a caret).
 fn add_filter_editable(focus: AddFocus) -> bool {
     matches!(focus, AddFocus::Tags | AddFocus::Due | AddFocus::Project)
 }
 
-/// Move the picker highlight with the same clamp in both directions.
 fn step_add_picker(app: &mut App, delta: isize) {
     let n = add_suggestions(app, &app.add.clone()).len();
     if n == 0 {
@@ -1771,9 +1674,8 @@ fn step_add_picker(app: &mut App, delta: isize) {
     app.add.picker = next as usize;
 }
 
-/// Move the popup suggestion highlight without touching fields.
-/// `Tab`/`Shift+Tab`/`Up`/`Down` share this so the contextual list has one
-/// cursor and `Tab` never duplicates a partial tag plus its completion.
+/// Move the popup suggestion highlight; `Tab` never duplicates a partial tag
+/// plus its completion.
 fn step_popup_suggest(app: &mut App, delta: isize) {
     let n = match app.popup.as_ref() {
         Some(p) => popup_suggestions(app, p).len(),
@@ -1794,7 +1696,6 @@ fn step_popup_suggest(app: &mut App, delta: isize) {
     }
 }
 
-/// Single-level undo snapshot: restores the list after `u`.
 #[derive(Clone)]
 struct UndoState {
     tasks: Vec<Task>,
@@ -1812,12 +1713,9 @@ struct SyncMessage {
 
 struct App {
     view: View,
-    /// Active palette. Loaded once at startup from `themes/<name>.toml`
-    /// (`SIAP_THEME` → `siap.toml` → built-in); every render path reads it.
+    /// Active palette, loaded once at startup (`SIAP_THEME` → `siap.toml` → built-in).
     theme: Theme,
-    /// Derived cache: unique non-empty task projects, sorted A–Z.
     projects: Vec<String>,
-    /// Deterministic color per cached project, shared by rows, chips, and the inspector.
     project_colors: HashMap<String, Color>,
     tasks: Vec<Task>,
     /// Active section registry: task values plus in-memory manual names.
@@ -1829,11 +1727,9 @@ struct App {
     /// Collapsed section headers (uppercase labels, `COMPLETED` included).
     /// Cursor can land on headers; `Enter` toggles. Survives refresh.
     collapsed: HashSet<String>,
-    /// Single-level undo snapshot (tasks + section registries).
     undo_snapshot: Option<UndoState>,
     /// View to return to when leaving Search (`/` opens it as a mode).
     search_origin: Option<View>,
-    /// First task-list item currently shown in the scrolling viewport.
     list_offset: Cell<usize>,
     selected: HashSet<String>,
     visual: bool,
@@ -1843,32 +1739,24 @@ struct App {
     /// Search-view query: always typed directly while Search is open,
     /// cleared on exit.
     search_query: String,
-    /// Char caret inside `search_query`.
     search_cursor: usize,
     show_help: bool,
     confirm_delete: Option<Vec<String>>,
     section_prompt: Option<SectionPrompt>,
     popup: Option<Popup>,
-    /// Inspector enabled state. Stays true while the read-only VIEW (or
-    /// EDIT) is enabled, even when the current view has no task rows to
-    /// show. The visible `popup` is cleared over empty views but rebuilt
-    /// on the cursor task as soon as a view has tasks again.
+    /// Inspector enabled. Stays set on empty views (visible `popup` cleared there),
+    /// so returning to a view with tasks reopens it.
     inspector_open: bool,
-    /// True while the left sidebar owns `j/k` navigation. `h` focuses it
-    /// from the list; `Enter` activates the highlighted row (a section
-    /// header toggles its filter) and `l`/`→` returns to the list.
+    /// True while the sidebar owns `j/k`; `Enter` activates the highlighted row.
     sidebar_focus: bool,
-    /// Cursor into `sidebar_rows()` while the sidebar is focused.
     sidebar_idx: usize,
     /// Session-only PROJECTS filter: hide projects without open tasks.
     hide_empty_projects: bool,
     /// Session-only TAGS filter: hide tags without open tasks.
     hide_empty_tags: bool,
-    /// First visible row of the sidebar nav box. Follows `sidebar_idx`
-    /// so the highlighted row never scrolls out of view.
     sidebar_offset: Cell<usize>,
-    /// Index into `active_tasks_sorted()` for the ACTIVE box. `Tab` cycles
-    /// it with wrap-around; rendering uses it modulo the list length.
+    /// Index into `active_tasks_sorted()` for the ACTIVE box; rendering uses it
+    /// modulo the list length.
     active_idx: usize,
     toast: String,
     /// When the current toast was set; toasts auto-clear after ~2.5s.
@@ -1894,7 +1782,6 @@ struct App {
     sync_rx: Option<mpsc::Receiver<SyncMessage>>,
     /// A write landed while a sync was in flight; run one more afterward.
     sync_pending: bool,
-    /// Toast to carry into the queued follow-up sync.
     pending_sync_toast: Option<String>,
     /// Test-only sync stub. `Some(Ok)` / `Some(Err)` forces `run_sync`
     /// without spawning `task sync`, so backend tests stay hermetic.
@@ -1904,11 +1791,8 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        // Resolve the palette first; a bad theme falls back with a warning.
         let (theme, theme_warning) = theme::load();
-        // Display prefs live flat in siap.toml; missing keys use defaults
-        // (empty sections shown, COMPLETED hidden). Test builds stay
-        // hermetic: they ignore the real config dir and start expanded.
+        // Test builds ignore the real config dir and start expanded.
         #[cfg(test)]
         let prefs = theme::DisplayPrefs {
             hide_empty_projects: false,
@@ -1969,7 +1853,6 @@ impl App {
             #[cfg(test)]
             sync_stub: None,
         };
-        // Mock tasks seed the offline fallback; live data reseeds on load.
         app.sync_projects();
         app.sync_sections();
         app.cursor_to_first_task();
@@ -1979,9 +1862,8 @@ impl App {
         app
     }
 
-    /// Project color shared by rows, chips, and the inspector. Cached projects use the
-    /// collision-resolved map; unknown names fall back to their preferred
-    /// palette slot so drafts still preview a stable color.
+    /// Project color: cached projects use the collision-resolved map; unknown
+    /// names fall back to their preferred slot so drafts preview stably.
     fn project_color(&self, name: &str) -> Color {
         if let Some(c) = self.project_colors.get(name) {
             return *c;
@@ -1989,19 +1871,16 @@ impl App {
         self.theme.project_palette[project_preferred_slot(name)]
     }
 
-    /// Set a toast with a timestamp so it auto-clears after ~2.5s.
     fn set_toast(&mut self, msg: String) {
         self.toast = msg;
         self.toast_at = Some(Instant::now());
     }
 
-    /// Clear any toast immediately.
     fn clear_toast(&mut self) {
         self.toast.clear();
         self.toast_at = None;
     }
 
-    /// Drop the toast once it has been visible for ~2.5s.
     fn expire_toast(&mut self) {
         if let Some(at) = self.toast_at {
             if at.elapsed() > Duration::from_millis(2500) {
@@ -2014,8 +1893,8 @@ impl App {
         }
     }
 
-    /// Backend writes run in production always; in tests only with an
-    /// explicit isolated dir so mock tests never touch live data.
+    /// Backend writes: always in production; in tests only with an isolated dir,
+    /// so mock tests never touch live data.
     fn uses_backend(&self) -> bool {
         #[cfg(test)]
         {
@@ -2036,7 +1915,7 @@ impl App {
         )
     }
 
-    /// Register the section UDA without user action; keep the list on failure.
+    /// Register the section UDA; keep the current list on failure.
     fn bootstrap_backend(&mut self) {
         if !self.uses_backend() {
             return;
@@ -2048,9 +1927,8 @@ impl App {
         }
     }
 
-    /// Re-export the list from the backend, holding the cursor by `uuid`.
-    /// Returns false (and toasts) on failure; never touches the sync header,
-    /// so a local reload can run before `task sync` finishes.
+    /// Re-export from the backend, holding the cursor by `uuid`. Returns false
+    /// (and toasts) on failure; never touches the sync header.
     fn reload_from_backend(&mut self) -> bool {
         if !self.uses_backend() {
             return true;
@@ -2081,10 +1959,8 @@ impl App {
         values.extend(done);
         let json = serde_json::to_string(&values).unwrap_or_default();
         self.tasks = tasks_from_export(&json, now);
-        // Header project tabs follow live task data; stale names leave.
         self.sync_projects();
-        // Section headers follow the live task values; manual names survive
-        // for the process even when no task carries them.
+        // Manual section names survive for the process even when no task carries them.
         self.sync_sections();
         if let Some(id) = hold {
             let rows = self.navigable_rows();
@@ -2109,8 +1985,7 @@ impl App {
         self.last_sync = Some(Local::now());
     }
 
-    /// Run `task sync` for the test path. Production runs it on a background
-    /// thread (`spawn_sync`) so the UI never waits on the network.
+    /// Synchronous `task sync` (test path); production uses `spawn_sync`.
     #[cfg(test)]
     fn run_sync(&self) -> Result<String, String> {
         if let Some(stub) = &self.sync_stub {
@@ -2124,9 +1999,8 @@ impl App {
         self.run_backend(&refs)
     }
 
-    /// Queue `task sync` after a write (or an idle tick). One sync runs at a
-    /// time; a write that lands during a sync queues one follow-up. Test
-    /// builds run it synchronously so stubbed outcomes stay deterministic.
+    /// Queue `task sync` after a write or idle tick: one at a time, with one queued
+    /// follow-up if a write lands mid-sync. Tests run it synchronously.
     fn request_sync(&mut self, ok_toast: Option<String>) {
         if !self.uses_backend() {
             return;
@@ -2150,7 +2024,6 @@ impl App {
         }
     }
 
-    /// Start one background `task sync`; `poll_sync` collects its result.
     #[cfg(not(test))]
     fn spawn_sync(&mut self, ok_toast: Option<String>) {
         let (tx, rx) = mpsc::channel();
@@ -2166,8 +2039,7 @@ impl App {
         self.sync_rx = Some(rx);
     }
 
-    /// Apply a finished background sync: re-export locally, update the
-    /// header, and append a failure to the triggering toast.
+    /// Apply a finished background sync: re-export, update the header, append failure.
     fn apply_sync_result(&mut self, msg: SyncMessage) {
         self.last_tick = Instant::now();
         let refreshed = self.reload_from_backend();
@@ -2194,7 +2066,6 @@ impl App {
     }
 
     /// Collect a finished background sync and start any queued follow-up.
-    /// No-op when nothing is in flight; the event loop calls it every frame.
     fn poll_sync(&mut self) {
         let received = match self.sync_rx.as_ref() {
             Some(rx) => rx.try_recv(),
@@ -2223,9 +2094,8 @@ impl App {
         }
     }
 
-    /// Re-export after a successful write, then queue the background sync.
-    /// Returns false when the local re-export failed; the header then marks
-    /// the failure and the write is still pushed.
+    /// Re-export after a write, then queue sync. False when the re-export failed
+    /// (the write is still pushed; the header marks the failure).
     fn commit_refresh(&mut self, ok_toast: &str) -> bool {
         if !self.reload_from_backend() {
             self.last_sync = Some(Local::now());
@@ -2238,8 +2108,7 @@ impl App {
         true
     }
 
-    /// Re-export after a partial write without replacing the current toast,
-    /// then queue the background sync.
+    /// Re-export after a partial write without replacing the toast, then queue sync.
     fn refresh_after_failed_write(&mut self) {
         if self.reload_from_backend() {
             self.request_sync(Some(self.toast.clone()));
@@ -2250,8 +2119,7 @@ impl App {
         }
     }
 
-    /// Background tick: queue `task sync` while idle. A sync already in
-    /// flight already re-exports on completion, so the tick is skipped then.
+    /// Idle tick: queue `task sync` (skipped while one is already in flight).
     fn auto_sync_tick(&mut self) {
         if !self.uses_backend() || self.sync_rx.is_some() {
             return;
@@ -2259,8 +2127,6 @@ impl App {
         self.request_sync(None);
     }
 
-    /// True when the idle tick is due. Disabled (`None`) never ticks;
-    /// otherwise defers to `should_sync_tick` with the stored interval.
     fn auto_sync_due(&self, now: Instant) -> bool {
         match self.sync_interval {
             None => false,
@@ -2268,12 +2134,9 @@ impl App {
         }
     }
 
-    /// Run backend writes in order, re-export locally, then queue
-    /// `task sync`. A failed write toasts with stderr and preserves the
-    /// list, selection, and cursor (no sync, no refresh). A failed sync still
-    /// re-exports: the local write is kept and the header marks the failure.
-    /// Returns true when the writes and the local reload both succeeded
-    /// (including warn-but-keep-local sync failures).
+    /// Run backend writes in order, re-export, then queue sync. A failed write
+    /// toasts and preserves list/selection/cursor (no sync); a failed sync still
+    /// re-exports — the local write is kept and the header marks the failure.
     fn backend_commit(
         &mut self,
         batches: &[Vec<String>],
@@ -2294,7 +2157,7 @@ impl App {
         self.tasks.iter().find(|t| t.uuid == uuid)
     }
 
-    /// Tasks this task waits on (`depends`), open only for display.
+    /// Tasks this task waits on (`depends`), open only, for display.
     fn blocked_by(&self, uuid: &str) -> Vec<&Task> {
         let deps: Vec<String> = self
             .task(uuid)
@@ -2309,7 +2172,7 @@ impl App {
         out
     }
 
-    /// Tasks waiting on this task (reverse `depends`), open only for display.
+    /// Tasks waiting on this task (reverse `depends`), open only, for display.
     fn blocking(&self, uuid: &str) -> Vec<&Task> {
         let mut out: Vec<&Task> = self
             .tasks
@@ -2320,11 +2183,8 @@ impl App {
         out
     }
 
-    /// Open (non-completed) task ids in display order.
-    /// Search ranks by relevance score, then urgency; Inbox, Today, All,
-    /// and tag views stay flat urgency-descending with no section grouping.
-    /// Project views group by section, then urgency.
-    /// Native `depends` never hides rows; blocked tasks stay visible dimmed.
+    /// Open (non-completed) task ids in display order: Search by relevance then
+    /// urgency; flat views by urgency; project views grouped by section.
     fn open_rows(&self) -> Vec<String> {
         let query = (self.view == View::Search)
             .then(|| search::Query::parse(&self.search_query))
@@ -2367,11 +2227,8 @@ impl App {
     }
 
     fn completed_rows(&self) -> Vec<String> {
-        // Dimmed COMPLETED tail: ten tasks at most, still filtered by the
-        // current view. In Search, relevance ranks first and recency breaks
-        // ties; elsewhere it stays the ten most recent completions.
-        // `deleted` never reaches here (only completed status is kept);
-        // missing `end` sorts last.
+        // COMPLETED tail: at most ten, filtered by the current view (Search ranks by
+        // relevance, recency tiebreaks; missing `end` sorts last).
         let query = (self.view == View::Search)
             .then(|| search::Query::parse(&self.search_query))
             .flatten();
@@ -2409,9 +2266,8 @@ impl App {
     }
 }
 
-/// Navigable list rows: section headers plus task rows, then the
-/// COMPLETED header plus completed rows. Headers are cursor stops;
-/// `Enter` on one toggles collapse. Collapsed groups hide their rows.
+/// Navigable rows: section headers + task rows, then COMPLETED header + rows.
+/// Headers are cursor stops; `Enter` toggles collapse.
 #[derive(Clone, PartialEq)]
 enum NavRow {
     SectionHeader(String),
@@ -2455,10 +2311,8 @@ impl App {
         self.clamp_cursor();
     }
 
-    /// Visible rows in display order, honoring `collapsed`.
-    /// Search, Inbox, Today, All, and tag views stay flat; only project
-    /// views render section headers. The COMPLETED tail stays collapsible
-    /// everywhere.
+    /// Visible rows, honoring `collapsed`. Only project views render section
+    /// headers; the COMPLETED tail stays collapsible everywhere.
     fn navigable_rows(&self) -> Vec<NavRow> {
         let ids = self.open_rows();
         let mut rows = Vec::new();
@@ -2475,7 +2329,6 @@ impl App {
             for (idx, id) in ids.iter().enumerate() {
                 let unsectioned = self.task(id).is_some_and(|t| t.section.trim().is_empty());
                 if unsectioned {
-                    // `ids` is already urgency-desc within the unsectioned rank.
                     let _ = idx;
                     rows.push(NavRow::Task(id.clone()));
                 }
@@ -2503,15 +2356,12 @@ impl App {
         rows
     }
 
-    /// After structural changes, prefer a task row over a header.
     fn cursor_to_first_task(&mut self) {
         let rows = self.navigable_rows();
         if let Some(pos) = rows
             .iter()
             .position(|r| matches!(r, NavRow::Task(_) | NavRow::CompletedTask(_)))
         {
-            // Keep the cursor when already on a task; otherwise land on the
-            // first task so headers never steal the initial position.
             match rows.get(self.cursor) {
                 Some(NavRow::Task(_)) | Some(NavRow::CompletedTask(_)) => {}
                 _ => self.cursor = pos,
@@ -2544,7 +2394,6 @@ impl App {
             self.selected.clear();
             self.visual = false;
             self.sync_projects();
-            // `sync_sections` rebuilds from tasks + manual names.
             self.sync_sections();
             self.cursor_to_first_task();
             self.set_toast("undone".into());
@@ -2604,8 +2453,7 @@ impl App {
         }
     }
 
-    /// Switch to an explicit view. Leaving Search clears its query so the
-    /// next visit starts clean; entering Search keeps the query box focused.
+    /// Switch view. Leaving Search clears its query; entering it keeps the box focused.
     fn switch_to_view(&mut self, next: View) {
         if self.view == View::Search && next != View::Search {
             self.search_query.clear();
@@ -2626,13 +2474,9 @@ impl App {
         self.follow_cursor_with_popup();
     }
 
-    /// Re-seat an open inspector on the cursor task. View switches park the
-    /// cursor in the new view, so a clean VIEW preview follows it instead of
-    /// going stale; an empty view (no task rows at all) hides the popup but
-    /// keeps `inspector_open` so returning to a view with tasks reopens it.
-    /// Headers (including COMPLETED) keep the current preview so it re-seats
-    /// as soon as the cursor returns to a task row.
-    /// Dirty, editing, and annotating drafts are never touched.
+    /// Re-seat an open inspector on the cursor task. Empty views hide the popup but
+    /// keep `inspector_open`; headers keep the current preview. Dirty, editing, and
+    /// annotating drafts are never touched.
     fn follow_cursor_with_popup(&mut self) {
         // Enabled either explicitly (`inspector_open`) or by a directly
         // installed clean preview (tests open `popup` without the flag).
@@ -2661,13 +2505,10 @@ impl App {
             // view with tasks reopens it.
             self.popup = None;
         }
-        // Otherwise (cursor on a header): keep the preview open so moving
-        // back to a task row re-seats it.
     }
 
-    /// `/` opens Search as a mode over the current view, remembering where
-    /// to return on `esc`. Search never shows the inspector, so any open
-    /// popup closes on entry.
+    /// `/` opens Search over the current view, remembering the return view;
+    /// any open inspector closes (Search never shows it).
     fn open_search(&mut self) {
         if self.view != View::Search {
             self.search_origin = Some(self.view.clone());
@@ -2677,8 +2518,7 @@ impl App {
         self.switch_to_view(View::Search);
     }
 
-    /// Leave Search back to the view it was opened from (Inbox if that
-    /// project or tag disappeared while searching).
+    /// Leave Search to its origin view (Inbox if that project/tag vanished).
     fn leave_search(&mut self) {
         let origin = self.search_origin.take().unwrap_or(View::Inbox);
         let target = match origin {
@@ -2692,9 +2532,8 @@ impl App {
         self.switch_to_view(target);
     }
 
-    /// Jump from a Search hit to its home view: the task's project view,
-    /// or ALL when it has no project. Headers toggle like the main list;
-    /// a task row switches views and parks the cursor on that same task.
+    /// Jump from a Search hit to its home view (project, else ALL), parking the
+    /// cursor on that task; headers toggle like the main list.
     fn navigate_search_selection(&mut self) {
         match self.cursor_nav() {
             Some(NavRow::SectionHeader(label)) => self.toggle_collapsed(&label),
@@ -2736,8 +2575,7 @@ impl App {
         }
     }
 
-    /// Open the EDIT property menu for the cursor task at once, without
-    /// requiring the read-only VIEW inspector first.
+    /// Open EDIT for the cursor task directly, skipping the read-only VIEW.
     fn open_edit_directly(&mut self) {
         let task = self.cursor_id().and_then(|id| self.task(&id).cloned());
         if let Some(t) = task {
@@ -2748,10 +2586,8 @@ impl App {
         }
     }
 
-    /// View tabs in order: Inbox, Today, All, then projects A–Z. Search
-    /// is intentionally absent; it is only reachable with `/`.
-    /// Tags live in the sidebar rows but are not view tabs.
-    /// No hotkey binds to view cycling anymore; kept for tests.
+    /// View tabs: Inbox, Today, All, then projects A–Z. Search is `/`-only, tags
+    /// are sidebar rows; kept for tests (no hotkey cycles tabs).
     #[allow(dead_code)]
     fn tab_views(&self) -> Vec<View> {
         let mut views = vec![View::Inbox, View::Today, View::All];
@@ -2759,9 +2595,8 @@ impl App {
         views
     }
 
-    /// One cursor stop per pinned view, then the PROJECTS header button
-    /// and every visible project, then the TAGS header button and every
-    /// visible tag. Search stays `/`-only.
+    /// Sidebar stops: pinned views, PROJECTS header + visible projects, TAGS
+    /// header + visible tags. Search stays `/`-only.
     fn sidebar_rows(&self) -> Vec<SidebarRow> {
         let mut rows = vec![
             SidebarRow::View(View::Inbox),
@@ -2806,9 +2641,7 @@ impl App {
         self.persist_display_prefs();
     }
 
-    /// Best-effort writeback of the three `hide_*` keys to `siap.toml`.
-    /// Preserves `theme` and unknown keys; failures are silent so a
-    /// read-only config never breaks toggling for the session.
+    /// Best-effort writeback of `hide_*` keys; failures are silent (session-only).
     fn persist_display_prefs(&self) {
         // Tests stay hermetic: never touch the real config dir.
         if cfg!(test) {
@@ -2825,15 +2658,12 @@ impl App {
         let _ = theme::write_display_prefs(&base.join("siap.toml"), &prefs);
     }
 
-    /// A project/tag row leaves the sidebar only while its section's
-    /// filter is on, it has no open tasks (`count_for` is the pending/
-    /// active count shown on the row), and it is not the active view.
+    /// A project/tag row is hidden only while its filter is on, it has no open
+    /// tasks, and it is not the active view.
     fn keep_sidebar_view(&self, view: &View, toggle: SidebarToggle) -> bool {
         !self.hide_empty(toggle) || view == &self.view || self.count_for(view) > 0
     }
 
-    /// Keep the sidebar cursor on the current view after a programmatic
-    /// switch (number keys, project fallback).
     fn sync_sidebar_to_view(&mut self) {
         let rows = self.sidebar_rows();
         if let Some(idx) = rows
@@ -2844,43 +2674,33 @@ impl App {
         }
     }
 
-    /// True while the inspector owns the keyboard in EDIT.
     fn in_edit(&self) -> bool {
         self.popup
             .as_ref()
             .is_some_and(|p| p.mode == PopupMode::Edit)
     }
 
-    /// True while the sidebar nav box owns the keyboard. EDIT takes focus,
-    /// so the sidebar dims while editing.
     fn sidebar_has_focus(&self) -> bool {
         self.sidebar_focus && !self.in_edit()
     }
 
-    /// True while the task list owns the keyboard. The add box and Search
-    /// query live inside the list frame, so the list stays highlighted
-    /// for both; EDIT takes focus, so the list dims while editing.
     fn list_has_focus(&self) -> bool {
         !self.sidebar_focus && !self.in_edit()
     }
 
-    /// True while the sidebar cursor sits on a section-header button.
     fn sidebar_cursor_on_toggle(&self) -> bool {
         self.sidebar_rows()
             .get(self.sidebar_idx)
             .is_some_and(|row| matches!(row, SidebarRow::Toggle(_)))
     }
 
-    /// Focus the sidebar from the list, parking the cursor on the view.
     fn focus_sidebar(&mut self) {
         self.sync_sidebar_to_view();
         self.sidebar_focus = true;
     }
 
-    /// Activate the highlighted sidebar row. A view row returns focus to
-    /// the list (the view already follows the cursor, see `move_sidebar`);
-    /// a section header flips its empty-row filter and keeps sidebar
-    /// focus so `Enter` can toggle it straight back.
+    /// Activate the highlighted sidebar row: a view returns focus to the list;
+    /// a section header flips its filter and keeps sidebar focus.
     fn activate_sidebar_idx(&mut self, idx: usize) {
         match self.sidebar_rows().get(idx).cloned() {
             Some(SidebarRow::Toggle(toggle)) => self.toggle_hide_empty(toggle),
@@ -2896,9 +2716,8 @@ impl App {
         }
     }
 
-    /// Move the sidebar cursor with clamping and no wrap-around. Landing
-    /// on a view makes it current immediately while focus stays in the
-    /// sidebar; landing on a section header leaves the current view alone.
+    /// Move the sidebar cursor (clamped, no wrap). Landing on a view makes it
+    /// current; landing on a section header leaves the view alone.
     fn move_sidebar(&mut self, delta: isize) {
         let rows = self.sidebar_rows();
         let n = rows.len() as isize;
@@ -2938,8 +2757,6 @@ impl App {
         out
     }
 
-    /// Cycle which running task the ACTIVE box shows. Wraps around;
-    /// a no-op with fewer than two active tasks.
     fn cycle_active(&mut self, delta: isize) {
         let n = self.active_tasks_sorted().len();
         if n < 2 {
@@ -2949,7 +2766,6 @@ impl App {
         self.active_idx = next as usize;
     }
 
-    /// Keep `active_idx` valid after the active set changes.
     fn clamp_active_idx(&mut self) {
         let n = self.active_tasks_sorted().len();
         if n == 0 {
@@ -2959,10 +2775,8 @@ impl App {
         }
     }
 
-    /// Cycle the sidebar views, including every project. No wrap-around:
-    /// moving past either end stays put. Search is a mode,
-    /// so leaving it returns to its origin view. Kept for tests;
-    /// no hotkey binds to it anymore.
+    /// Cycle views incl. projects (no wrap). Leaving Search returns to its origin.
+    /// Kept for tests; no hotkey binds to it.
     #[allow(dead_code)]
     fn cycle_view(&mut self, delta: isize) {
         if self.view == View::Search {
@@ -2975,8 +2789,7 @@ impl App {
         self.switch_to_view(tabs[next].clone());
     }
 
-    /// Number-key shortcuts: `0` is Search (for `/`), `1`–`3` are the
-    /// permanent views, and `4`+ pick a project tab.
+    /// Number keys: `0` Search, `1`–`3` permanent views, `4`+ project tabs.
     fn switch_view(&mut self, n: usize) {
         match n {
             0 => self.open_search(),
@@ -3075,9 +2888,7 @@ impl App {
             self.toggle_ids(&[id]);
         }
     }
-    /// `d` toggles done/undone: open tasks complete, completed tasks reopen
-    /// via `task <uuid> modify status:pending`. Works on the selection or
-    /// the cursor row (open and COMPLETED rows alike).
+    /// `d` toggles done/undone on the selection or cursor row (open and COMPLETED).
     fn toggle_ids(&mut self, ids: &[String]) {
         if ids.is_empty() {
             return;
@@ -3236,7 +3047,7 @@ impl App {
             self.set_toast(format!("deleted {} task(s)", ids.len()));
         }
     }
-    /// Retag helper kept for tests; no hotkey binds to it anymore.
+    /// Retag helper kept for tests; no hotkey binds to it.
     #[allow(dead_code)]
     fn bulk_toggle_tag(&mut self) {
         let ids: Vec<String> = self.selected.iter().cloned().collect();
@@ -3285,9 +3096,8 @@ impl App {
         self.visual = false;
         self.set_toast(format!("retagged {} task(s)", ids.len()));
     }
-    /// Rebuild the registry from task values plus manual additions.
-    /// Unsectioned tasks are not a registry entry; project views render
-    /// them as a flat list above the section headers.
+    /// Rebuild the registry from task values plus manual additions. Unsectioned
+    /// tasks are not an entry; project views list them above the headers.
     fn sync_sections(&mut self) {
         let mut names: Vec<String> = self
             .tasks
@@ -3301,8 +3111,7 @@ impl App {
         self.sections = names;
     }
 
-    /// Rebuild the project cache from task data, sorted A–Z. Stale names
-    /// leave; when the active project disappears the view falls back to All.
+    /// Rebuild the project cache, sorted A–Z; a vanished active project falls back to All.
     fn sync_projects(&mut self) {
         let mut names: Vec<String> = self
             .tasks
@@ -3366,7 +3175,6 @@ impl App {
         self.sections.iter().any(|s| s.eq_ignore_ascii_case(name))
     }
 
-    /// Keep the cursor on the same task after an in-memory sort change.
     fn hold_cursor_on(&mut self, id: &str) {
         if let Some(idx) = self.navigable_rows().iter().position(|r| match r {
             NavRow::Task(u) | NavRow::CompletedTask(u) => u == id,
@@ -3378,9 +3186,8 @@ impl App {
         }
     }
 
-    /// Section moves are disabled outside project views: flat lists show
-    /// no sections, so the hidden value is preserved and a hint points
-    /// at project views.
+    /// Section moves only in project views (flat lists show no sections); elsewhere
+    /// the hidden value is preserved and a hint points at project views.
     fn refuse_section_in_inbox(&mut self) -> bool {
         if !matches!(self.view, View::Project(_)) {
             self.set_toast("sections live in project views".into());
@@ -3409,9 +3216,7 @@ impl App {
         }
     }
 
-    /// Cycle the section of every selected task (each from its own current
-    /// section), or of the cursor task when nothing is selected. Never
-    /// changes projects.
+    /// Cycle the section of every selected task (or the cursor task). Never changes projects.
     fn move_section_forward(&mut self) {
         if self.refuse_section_in_inbox() {
             return;
@@ -3577,7 +3382,6 @@ impl App {
             }
             return;
         }
-        // The old name leaves the registry; task values seed the new one.
         self.manual_sections
             .retain(|s| !s.eq_ignore_ascii_case(old));
         for t in self
@@ -3616,8 +3420,7 @@ impl App {
         self.set_toast(format!("removed empty section {actual}"));
     }
     fn quick_add_commit(&mut self) {
-        // Single-create: one Enter is exactly one task; pasted newlines join.
-        // Stays in add mode for rapid entry — esc leaves.
+        // One Enter creates exactly one task (pasted newlines join); stays in add mode.
         let title: String = self
             .add
             .desc
@@ -3628,8 +3431,6 @@ impl App {
             self.set_toast("description required".into());
             return;
         }
-        // Editor parity: resolve `depends` display IDs before any write.
-        // Unknown IDs toast and keep the draft, exactly like popup save.
         let mut new_deps: Vec<String> = Vec::new();
         for tok in &self.add.depends {
             match resolve_depends_token(self, tok) {
@@ -3661,8 +3462,7 @@ impl App {
                 due = vd;
             }
         }
-        // Tag views keep the new task in view: an empty tag draft inherits
-        // the active tag, mirroring the project-view project prefill.
+        // Tag views: an empty tag draft inherits the active tag.
         if tags.is_empty() {
             if let View::Tag(tag) = &self.view {
                 tags = vec![tag.clone()];
@@ -3673,9 +3473,7 @@ impl App {
             self.set_toast("recurrence needs a due date".into());
             return;
         }
-        // Write-through: `task add`, re-export locally, then queue the
-        // background sync. The draft section (from `a` on a section context)
-        // rides along as `siapsection:`; empty stays unsectioned.
+        // The draft section (from `a` on a section context) rides along as `siapsection:`.
         if self.uses_backend() {
             let prio = if self.add.prio_set {
                 Some(self.add.prio)
@@ -3749,12 +3547,9 @@ impl App {
         self.set_toast("created 1 task · esc done".into());
         self.clamp_cursor();
     }
-    /// Apply the highlighted add-picker suggestion into the draft.
-    /// A non-empty tag filter creates custom tags: `Enter` toggles each
-    /// whitespace/comma-separated word (stripping leading `+`/`#`) so new
-    /// tags no longer require a pre-existing suggestion. A non-empty
-    /// project/due filter is used as-is on `Enter`, creating a new project
-    /// or a custom date instead of requiring a preset pick.
+    /// Apply the highlighted add-picker suggestion. Custom entries need no preset:
+    /// a non-empty tag filter toggles each typed word as a tag; a non-empty
+    /// project/due filter is used as-is.
     fn apply_add_suggestion(&mut self) {
         if self.add.focus == AddFocus::Tags && !self.add.filter.trim().is_empty() {
             if self.add.filter.trim().eq_ignore_ascii_case(CTX_CLEAR_TAGS) {
@@ -3783,7 +3578,6 @@ impl App {
             self.add.picker = 0;
             return;
         }
-        // Custom project: typing a new name + Enter uses it as-is.
         if self.add.focus == AddFocus::Project && !self.add.filter.trim().is_empty() {
             let raw = self.add.filter.trim().to_string();
             if raw.eq_ignore_ascii_case(CTX_CLEAR_PROJECT) {
@@ -3801,9 +3595,7 @@ impl App {
             self.add.picker = 0;
             return;
         }
-        // Fixed-list `depends`: no typed IDs; Enter always applies the
-        // highlighted row below.
-        // Custom due: typing a date + Enter uses it as-is.
+        // Fixed-list `depends`: Enter always applies the highlighted row.
         if self.add.focus == AddFocus::Due && !self.add.filter.trim().is_empty() {
             let raw = self.add.filter.trim().to_string();
             if raw.eq_ignore_ascii_case(CTX_CLEAR_DATE) {
@@ -3910,10 +3702,9 @@ impl App {
             AddFocus::Desc => {}
         }
     }
-    /// Delete a recurring template and the later pending occurrences while
-    /// keeping the edited occurrence and its earlier occurrences. Missing
-    /// UUIDs are treated as already deleted, so retrying a partly finished
-    /// detach can complete the cleanup.
+    /// Delete a recurring template and its later pending occurrences, keeping the
+    /// edited and earlier ones. Missing UUIDs count as already deleted, so a
+    /// partly finished cleanup can be retried.
     fn remove_recurring_series(&mut self, parent: &str, siblings: &[String]) -> Result<(), String> {
         let mut doomed = Vec::with_capacity(siblings.len() + 1);
         if !parent.is_empty() {
@@ -3933,15 +3724,12 @@ impl App {
         Ok(())
     }
 
-    /// Strip `recur`/`parent` from one kept occurrence through `task edit`.
     fn detach_recurring_task(&self, uuid: &str) -> Result<(), String> {
         let args = backend::build_detach_recur_args(uuid);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run_backend(&refs).map(|_| ())
     }
 
-    /// Enter on a highlighted property: text/picker fields start editing in
-    /// place; the annotations row opens its note list instead.
     fn begin_popup_field_edit(&mut self) {
         let Some(p) = self.popup.as_mut() else {
             return;
@@ -3957,9 +3745,6 @@ impl App {
         }
     }
 
-    /// Esc on the property highlight leaves EDIT for the read-only inspector.
-    /// Reloading the draft from the saved task discards any in-flight value
-    /// edit as a safety net.
     fn exit_popup_edit(&mut self) {
         let saved = self
             .popup
@@ -3973,14 +3758,11 @@ impl App {
             p.notes_open = false;
             p.annotating = false;
         }
-        // VIEW follows the list; re-seat if a save moved the edited task
-        // out of the current view.
         self.follow_cursor_with_popup();
         self.clear_toast();
     }
 
     fn save_popup(&mut self) {
-        // Enter saves and returns to VIEW; the popup stays open for tweaks.
         let (task_id, desc, project, due, prio, tags_str, depends_str, recur_str) =
             match self.popup.as_ref() {
                 Some(p) => (
@@ -3999,13 +3781,11 @@ impl App {
             self.set_toast("description required".into());
             return;
         }
-        // Recurrence needs a due date; taskwarrior enforces the same.
         if !backend::is_recur_cleared(&recur_str) && due.trim().is_empty() {
             self.set_toast("recurrence needs a due date".into());
             return;
         }
-        // Validate `depends` before any write: unknown IDs and self-links
-        // toast and stay in EDIT.
+        // Validate `depends` before any write: unknown IDs and self-links stay in EDIT.
         let new_deps = match parse_depends_uuids(self, &depends_str) {
             Ok(v) => v,
             Err(bad) => {
@@ -4025,9 +3805,8 @@ impl App {
             .task(&task_id)
             .map(|t| t.depends.clone())
             .unwrap_or_default();
-        // Clearing recurrence on a generated occurrence keeps that task and
-        // every earlier occurrence, but removes the hidden template and the
-        // later occurrences. Kept occurrences all become one-offs.
+        // Clearing recurrence on a generated occurrence: keep it and earlier ones as
+        // one-offs; remove the hidden template and later occurrences.
         let saved = self.task(&task_id).cloned();
         let clearing_recur =
             saved.as_ref().is_some_and(is_recurring) && backend::is_recur_cleared(&recur_str);
@@ -4042,13 +3821,9 @@ impl App {
             _ => (Vec::new(), Vec::new()),
         };
         self.push_undo();
-        // Write-through: `task <uuid> modify`, re-export locally, then queue
-        // the background sync. Failures toast and preserve
-        // list/selection/cursor.
         if self.uses_backend() {
             if clearing_recur {
-                // Detach earlier occurrences first so a failure leaves the
-                // edited task recurring and the cleanup retryable.
+                // Detach earlier occurrences first, so a failure leaves a retryable state.
                 for uuid in &previous_recurring {
                     if let Err(e) = self.detach_recurring_task(uuid) {
                         self.set_toast(format!("recurrence detach failed: {e}"));
@@ -4095,7 +3870,6 @@ impl App {
                     return;
                 }
             }
-            // Native `depends`: add-if-missing / remove-one per UUID.
             let added: Vec<&String> = new_deps.iter().filter(|d| !old_deps.contains(d)).collect();
             let removed: Vec<&String> = old_deps.iter().filter(|d| !new_deps.contains(d)).collect();
             for dep in added {
@@ -4117,9 +3891,8 @@ impl App {
                 }
             }
             self.commit_refresh("saved");
-            // Re-sync the draft to the saved values (short IDs can shift and
-            // text saves trim) so a later `e` + `esc` compares clean instead
-            // of showing a stale `● unsaved`.
+            // Re-sync the draft to saved values (short IDs shift, saves trim) so `e`+`esc`
+            // never shows a stale `● unsaved`.
             let synced = self.task(&task_id).cloned().map(|t| {
                 let due = editable_due_input(&t);
                 let depends = depends_display_for(self, &t);
@@ -4161,7 +3934,6 @@ impl App {
         }
         let depends_to_store = new_deps.clone();
         if clearing_recur {
-            // Earlier occurrences stay as one-offs instead of being deleted.
             for uuid in &previous_recurring {
                 if let Some(t) = self.tasks.iter_mut().find(|t| &t.uuid == uuid) {
                     t.recur = "none".into();
@@ -4188,8 +3960,6 @@ impl App {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.trim_start_matches(['+', '#']).to_string())
                 .collect();
-            // `status` stays read-only; annotations save through
-            // `annotate`/`denotate`, never through this modify.
             t.depends = depends_to_store;
             let recur_draft = recur_str.trim().to_string();
             t.recur = if backend::is_recur_cleared(&recur_draft) {
@@ -4203,8 +3973,6 @@ impl App {
                 _ => 3.0,
             };
         }
-        // Re-sync the draft to the saved values (saves trim text) so a later
-        // `e` + `esc` compares clean instead of showing a stale `● unsaved`.
         let synced = self.task(&task_id).cloned().map(|t| {
             let due = editable_due_input(&t);
             let depends = depends_display_for(self, &t);
@@ -4245,9 +4013,8 @@ impl App {
         self.sync_projects();
         self.set_toast("saved".into());
     }
-    /// Apply the highlighted inline suggestion into the draft field.
-    /// `Enter` applies (tags replace the in-progress token) then saves.
-    /// `Tab`/`Shift+Tab`/`Up`/`Down` only move the highlight.
+    /// Apply the highlighted suggestion: `Enter` applies (tags replace the last
+    /// token) then saves; `Tab`/`Shift+Tab`/arrows only move the highlight.
     fn apply_popup_suggestion(&mut self) {
         let (sug, idx, field) = match self.popup.as_ref() {
             Some(p) => (popup_suggestions(self, p), p.suggest_idx, p.field),
@@ -4302,11 +4069,8 @@ impl App {
         }
     }
 
-    /// Apply the highlighted `depends` suggestion to the draft: the
-    /// highlighted ID is appended, `no dependencies` clears the draft.
-    /// Returns true when the draft changed (the Enter handler saves right
-    /// after, so no toast here — `save_popup`'s result wins); false keeps
-    /// the current toast and stays in EDIT.
+    /// Apply the highlighted `depends` suggestion (append the ID, or clear for
+    /// `no dependencies`). True when the draft changed; the Enter handler saves.
     fn apply_depends_suggestion(&mut self) -> bool {
         let (sug, idx) = match self.popup.as_ref() {
             Some(p) => (popup_suggestions(self, p), p.suggest_idx),
@@ -4334,8 +4098,6 @@ impl App {
             .as_ref()
             .is_some_and(|p| parse_depends_tokens(&p.depends).iter().any(|x| x == &id))
         {
-            // Already linked (hidden from the list, so unreachable by
-            // picking); keep the draft and let the save confirm it.
             return true;
         }
         if let Some(p) = self.popup.as_mut() {
@@ -4354,8 +4116,7 @@ impl App {
         true
     }
 
-    /// Revert only the focused EDIT field to its saved task value.
-    /// Returns true when something was actually discarded.
+    /// Revert only the focused EDIT field to its saved value.
     fn revert_popup_field(&mut self) -> bool {
         let (task_id, field) = match self.popup.as_ref() {
             Some(p) => (p.task_id.clone(), p.field),
@@ -4401,7 +4162,6 @@ impl App {
             },
             None => false,
         };
-        // Compute the reverted display before taking a mutable borrow.
         let depends_display = if field == F_DEPENDS {
             self.tasks
                 .iter()
@@ -4460,10 +4220,8 @@ impl App {
         changed
     }
 
-    /// Save the annotation draft via `task <uuid> annotate <text>`.
-    /// Empty drafts toast and stay in the draft; backend failures toast with
-    /// stderr. A successful add returns to the note list with the new note
-    /// selected.
+    /// Save the annotation draft via `task <uuid> annotate <text>`. Empty drafts
+    /// toast and stay; success returns to the note list on the new note.
     fn annotate_current(&mut self) {
         let (task_id, text) = match self.popup.as_ref() {
             Some(p) => (p.task_id.clone(), p.annotation_draft.trim().to_string()),
@@ -4506,9 +4264,8 @@ impl App {
         }
     }
 
-    /// Remove the selected annotation via `task <uuid> denotate <text>`.
-    /// Taskwarrior matches by exact description text; the popup keeps its
-    /// selection clamped to the remaining notes.
+    /// Remove the selected annotation via `task <uuid> denotate <text>` (taskwarrior
+    /// matches by exact description text).
     fn denotate_selected(&mut self) {
         let (task_id, idx) = match self.popup.as_ref() {
             Some(p) => (p.task_id.clone(), p.annotation_idx),
@@ -4546,7 +4303,6 @@ impl App {
         }
     }
 
-    /// Cycle the selected annotation with clamping.
     fn cycle_annotation(&mut self, delta: i32) {
         let len = match self.popup.as_ref() {
             Some(p) => self
@@ -4669,24 +4425,20 @@ fn main() -> io::Result<()> {
         print_help();
         return Ok(());
     }
-    // Old mockup flags are gone; anything else just runs the single UI.
     run()
 }
 
 fn run() -> io::Result<()> {
-    // Every launch keeps a discoverable theme template in the config dir.
     if let Some(base) = theme::config_dir() {
         let _ = theme::ensure_example_template(&base);
     }
     let mut app = App::new();
-    // 3.1 + 3.4: register the section UDA on launch, then load live data;
-    // failures toast and keep the current list with cursor held by `uuid`.
+    // Register the section UDA, then load live data; failures toast and keep the
+    // current list with the cursor held by `uuid`.
     app.bootstrap_backend();
     app.refresh_from_backend();
     let mut term = enter_tui()?;
     loop {
-        // Apply a finished background sync (if any) before drawing so the
-        // header, list, and toast reflect it immediately.
         app.poll_sync();
         app.expire_toast();
         term.draw(|f| render(f, &app))?;
@@ -4710,19 +4462,15 @@ fn run() -> io::Result<()> {
                 }
                 continue;
             }
-            // The inline section prompt blocks list and add keys.
             if route_key(&mut app, k.code) {
                 continue;
             }
-            // Add box owns keys even with the inspector open, so `a` keeps
-            // working behind the split pane; Esc leaves add mode first.
+            // Add box owns keys even with the inspector open; Esc leaves add mode first.
             if app.add_mode {
                 add_key(&mut app, k.code, k.modifiers);
                 continue;
             }
-            // Search owns every key while open: typing filters, arrows/Tab
-            // move the results cursor, `Enter` jumps to the task, `Esc`
-            // returns. The inspector never opens behind it.
+            // Search owns every key while open; the inspector never opens behind it.
             if app.view == View::Search && search_key(&mut app, k.code, k.modifiers) {
                 continue;
             }
@@ -4732,18 +4480,12 @@ fn run() -> io::Result<()> {
                 app.undo();
                 continue;
             }
-            // `q` only quits the application; it never closes help, the
-            // inspector, or any other surface. Text inputs (add, Search,
-            // section prompt, EDIT) already consumed the key above.
+            // `q` only quits the app; it never closes help or any other surface.
             if k.code == KeyCode::Char('q') {
                 break;
             }
-            // Sidebar owns `j/k` while focused; `Enter` activates the row
-            // (a section header toggles its empty-row filter and keeps
-            // focus, a view returns to the list), while `l`/`→` return to
-            // the list without toggling. Number keys jump to a view and
-            // return focus to the list. It also owns keys with a read-only
-            // inspector open; EDIT takes them back.
+            // Sidebar owns `j/k` while focused (also with a read-only inspector open);
+            // EDIT takes the keys back.
             if app.sidebar_focus
                 && !app.add_mode
                 && app.view != View::Search
@@ -4820,9 +4562,7 @@ fn run() -> io::Result<()> {
                     }
                 }
             }
-            // The read-only inspector never takes keys: the list and sidebar
-            // stay in charge and the preview follows the cursor. EDIT owns
-            // keys until it exits.
+            // The read-only inspector never takes keys; EDIT owns them until it exits.
             if app.popup.is_some() {
                 if app
                     .popup
@@ -4845,9 +4585,7 @@ fn run() -> io::Result<()> {
                     }
                 }
                 KeyCode::Char('?') => app.show_help = !app.show_help,
-                // `h` focuses the sidebar; `l`/`→` open exactly like Enter.
                 KeyCode::Char('h') | KeyCode::Left => app.focus_sidebar(),
-                // `Tab` cycles the ACTIVE box with wrap-around.
                 KeyCode::Tab => {
                     if k.modifiers.contains(KeyModifiers::SHIFT) {
                         app.cycle_active(-1);
@@ -4862,12 +4600,10 @@ fn run() -> io::Result<()> {
                         app.activate_sidebar_idx(idx);
                     }
                 }
-                // `→` opens exactly like Enter; it never changes views.
                 KeyCode::Right => open_cursor_row(&mut app),
                 KeyCode::Char('j') | KeyCode::Down => app.move_down(),
                 KeyCode::Char('k') | KeyCode::Up => app.move_up(),
                 KeyCode::Enter => open_cursor_row(&mut app),
-                // `e` jumps straight into EDIT for the cursor task.
                 KeyCode::Char('e') => app.open_edit_directly(),
                 KeyCode::Char(' ') => {
                     if let Some(id) = app.cursor_id() {
@@ -4882,7 +4618,6 @@ fn run() -> io::Result<()> {
                     }
                 }
                 KeyCode::Char('a') => {
-                    // Search has no add box; every key types into the query.
                     if app.view != View::Search {
                         app.add_mode = true;
                         app.add = AddDraft::fresh_in_section(cursor_section(&app));
@@ -4901,8 +4636,6 @@ fn run() -> io::Result<()> {
                 KeyCode::Char('D') => app.request_delete(),
                 KeyCode::Char('m') => app.move_section_forward(),
                 KeyCode::Char('/') => app.open_search(),
-                // 3.4: manual refresh picks up external edits; failures
-                // toast and preserve list/selection/cursor.
                 KeyCode::Char('r') => app.refresh_from_backend(),
                 KeyCode::Char('A') => app.open_section_prompt(SectionPromptKind::Add),
                 KeyCode::Char('R') => app.open_section_prompt(SectionPromptKind::Rename),
@@ -4920,9 +4653,8 @@ fn run() -> io::Result<()> {
     leave_tui(term)
 }
 
-/// Open the row under the list cursor: toggle a header, or open the task
-/// popup. In Search the inspector stays closed: `Enter` jumps to the
-/// highlighted task's home view instead.
+/// Open the row under the cursor: toggle a header, or open the task popup.
+/// In Search, `Enter` jumps to the task's home view instead.
 fn open_cursor_row(app: &mut App) {
     if app.view == View::Search {
         app.navigate_search_selection();
@@ -4941,22 +4673,15 @@ fn open_cursor_row(app: &mut App) {
     }
 }
 
-/// Keyboard for the read-only inspector's split view. The inspector never
-/// takes keys: `j`/`k`/`↑`/`↓` move the list and the preview follows the
-/// cursor, `h` focuses the sidebar, `e` enters EDIT, and `Enter`/`esc`
-/// close the inspector (`q` always quits instead). Every other list hotkey
-/// (`space`, `s`, `d`, `u`, `D`, `m`, `v`, `r`, `A`/`R`/`X`, `1`–`9`, `/`, `?`)
-/// works exactly like the main list; a clean preview re-seats on the cursor
-/// task after each one.
+/// Inspector keys: the inspector never takes keys — list/sidebar keep them
+/// and a clean preview follows the cursor; other list hotkeys work as usual.
 fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
-    // Undo works behind the inspector too.
     if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('z' | 'Z')) {
         app.undo();
         refresh_list_preview(app);
         return;
     }
-    // `a` opens the add box without closing the inspector; add mode then
-    // owns keys until Esc. Search has no add box.
+    // `a` opens the add box without closing the inspector.
     if code == KeyCode::Char('a') {
         if app.view != View::Search {
             app.add_mode = true;
@@ -4965,13 +4690,11 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         return;
     }
     let before = app.cursor_id();
-    // True for keys that can change task data: the clean preview refreshes
-    // afterwards so `s`/`d`/etc show straight away.
+    // Keys that mutate task data refresh a clean preview in place afterwards.
     let mut mutated = false;
     match code {
         KeyCode::Char('j') | KeyCode::Down => app.move_down(),
         KeyCode::Char('k') | KeyCode::Up => app.move_up(),
-        // `Tab` cycles the ACTIVE box with wrap-around.
         KeyCode::Tab => {
             if mods.contains(KeyModifiers::SHIFT) {
                 app.cycle_active(-1);
@@ -4980,8 +4703,7 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             }
         }
         KeyCode::BackTab => app.cycle_active(-1),
-        // `e` hands the inspector to EDIT; the list and sidebar let go until
-        // EDIT exits. `Enter` keeps the old toggle-off behavior.
+        // `e` hands the inspector to EDIT; the list/sidebar let go until it exits.
         KeyCode::Char('e') => {
             app.sidebar_focus = false;
             if let Some(p) = app.popup.as_mut() {
@@ -5007,9 +4729,7 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             }
         }
         KeyCode::Char('?') => app.show_help = !app.show_help,
-        // `/` closes the inspector and focuses Search.
         KeyCode::Char('/') => app.open_search(),
-        // `h` focuses the sidebar.
         KeyCode::Char('h') | KeyCode::Left => app.focus_sidebar(),
         KeyCode::Char(' ') => {
             if let Some(id) = app.cursor_id() {
@@ -5050,8 +4770,6 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             app.move_section_forward();
             mutated = true;
         }
-        // 3.4: manual refresh picks up external edits; failures
-        // toast and preserve list/selection/cursor.
         KeyCode::Char('r') => {
             app.refresh_from_backend();
             mutated = true;
@@ -5074,11 +4792,8 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         KeyCode::Char(c @ '4'..='9') => app.switch_view(c.to_digit(10).unwrap_or(4) as usize),
         _ => {}
     }
-    // The preview follows the cursor, re-seating on the new row; headers
-    // have no task, so the inspector simply holds its row there. Refocus
-    // and close keys leave the cursor alone, so the open draft keeps its
-    // field position instead of reopening fresh. Mutating keys refresh a
-    // clean preview in place instead.
+    // A clean preview re-seats on the cursor task; headers hold the current row.
+    // Refocus/close keys leave the cursor (and field position) alone.
     if mutated {
         refresh_list_preview(app);
     } else if app.cursor_id() != before {
@@ -5086,9 +4801,7 @@ fn list_focus_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     }
 }
 
-/// Re-seat a clean inspector preview on the cursor task without losing the
-/// focused field position. Dirty, editing, and annotating drafts are never
-/// touched (`follow_cursor_with_popup` already guards those).
+/// Re-seat a clean preview on the cursor task, keeping the focused field position.
 fn refresh_list_preview(app: &mut App) {
     if app.popup.is_none() && !app.inspector_open {
         return;
@@ -5102,11 +4815,8 @@ fn refresh_list_preview(app: &mut App) {
     }
 }
 
-/// Search-view keyboard. The query box is always focused while Search is
-/// open: every printable key types (so `q`/`l`/`?` filter instead of firing
-/// hotkeys), `←`/`→` move the caret, `Tab`/`Shift+Tab`/`↑`/`↓` move the
-/// results cursor, `Enter` jumps to the highlighted task, and `Esc` leaves
-/// Search. Always returns true so no list hotkey runs behind Search.
+/// Search keyboard: the query box stays focused (printables type, never fire
+/// hotkeys); arrows/Tab move results, `Enter` jumps, `Esc` leaves.
 fn search_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     match code {
         KeyCode::Esc => {
@@ -5154,8 +4864,7 @@ fn search_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     true
 }
 
-/// Route a key to the inline section prompt. Returns true when consumed,
-/// so list and add keys are blocked while the prompt is open.
+/// Route a key to the inline section prompt; true when consumed.
 fn route_key(app: &mut App, code: KeyCode) -> bool {
     if app.section_prompt.is_none() {
         return false;
@@ -5200,11 +4909,9 @@ fn section_prompt_key(app: &mut App, code: KeyCode) {
     }
 }
 
-/// Add-box keyboard: Desc has immediate focus; trigger chars jump to
-/// the matching picker so no hotkey needs memorizing. Each picker shows
-/// only its own hints (explicit + unique inputs). `←`/`→` move the caret
-/// in the description and in text pickers; `Backspace`/`Delete` edit
-/// around it. Trigger chars stay reserved even mid-description.
+/// Add-box keyboard: description has immediate focus, trigger chars jump to
+/// pickers (reserved even mid-description). Fixed lists take `j/k` too; text
+/// filters keep `j/k` typable (tags like `judo`).
 fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     let focus = app.add.focus;
     match focus {
@@ -5281,18 +4988,12 @@ fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 app.add.picker = 0;
             }
             KeyCode::Enter => {
-                // apply_add_suggestion owns the next focus: tags stay,
-                // due/project/priority return to desc, More opens its picker.
                 app.apply_add_suggestion();
             }
             KeyCode::Up => step_add_picker(app, -1),
             KeyCode::BackTab => step_add_picker(app, -1),
             KeyCode::Tab if mods.contains(KeyModifiers::SHIFT) => step_add_picker(app, -1),
             KeyCode::Down | KeyCode::Tab => step_add_picker(app, 1),
-            // Fixed lists own j/k as well as arrows/Tab: priority, the
-            // fixed-list depends/recur pickers, and the + more menu have no text
-            // input, so j/k moves the highlight instead of typing.
-            // Tags/project/due keep j/k typable for filters like `judo`.
             KeyCode::Char('j')
                 if !mods.contains(KeyModifiers::CONTROL)
                     && !mods.contains(KeyModifiers::ALT)
@@ -5328,14 +5029,12 @@ fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             }
             KeyCode::Backspace => {
                 if !app.add.filter.is_empty() {
-                    // A typed filter is text first: edit it, keep the chip.
                     app.add.filter_cursor =
                         delete_before(&mut app.add.filter, app.add.filter_cursor);
                     if focus == AddFocus::Due {
                         app.add.due = app.add.filter.clone();
                     }
                 } else {
-                    // Empty filter: Backspace removes the focused attribute.
                     app.add.filter_cursor = 0;
                     match focus {
                         AddFocus::Tags => {
@@ -5352,7 +5051,6 @@ fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                         }
                         AddFocus::Recur => {
                             app.add.recur.clear();
-                            // Park on `no recurrence` so Enter keeps the clear.
                             app.add.picker = recur_presets().len().saturating_sub(1);
                         }
                         AddFocus::Desc | AddFocus::More => {}
@@ -5365,9 +5063,6 @@ fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             KeyCode::Char(c)
                 if !mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) =>
             {
-                // Arrows/Tab own the list, so j/k (and every other
-                // printable) types into the filter — tags like `judo`
-                // or `kettle` stay typable.
                 if focus == AddFocus::Priority && matches!(c, '1' | '2' | '3') {
                     app.add.prio = match c {
                         '1' => 'H',
@@ -5381,7 +5076,6 @@ fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 } else if focus == AddFocus::Due
                     && !matches!(c, '#' | '@' | '!' | '+' | '~' | '&' | '*')
                 {
-                    // Typing doubles as manual date entry, Enter applies.
                     app.add.filter_cursor =
                         insert_char_at(&mut app.add.filter, app.add.filter_cursor, c);
                     app.add.due = app.add.filter.clone();
@@ -5391,8 +5085,6 @@ fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 } else if matches!(focus, AddFocus::Depends | AddFocus::Recur)
                     && !matches!(c, '#' | '~' | '@' | '!' | '+' | '&' | '*')
                 {
-                    // Fixed lists: printable keys do nothing; only the
-                    // trigger chars below switch pickers.
                 } else if !matches!(c, '#' | '~' | '@' | '!' | '+' | '&' | '*')
                     && matches!(focus, AddFocus::Tags | AddFocus::Project)
                 {
@@ -5421,27 +5113,9 @@ fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     }
 }
 
-/// Popup keyboard: VIEW moves with `j/k`, `e` edits the focused field only,
-/// `a` adds an annotation inline, `[`/`]` selects one and `D` removes it.
-/// EDIT edits that one field: `Tab`/`Shift+Tab`/`Up`/`Down` move the
-/// suggestion highlight (`j`/`k` also move it on the fixed priority list
-/// and the fixed-list `depends` picker, where typing is ignored),
-/// `Left`/`Right` move the text cursor (not in `depends`), `Backspace`/
-/// `Delete` edit around it,
-/// `Enter` applies the highlight (tags replace the last token,
-/// `depends` appends it) then saves, `Backspace` in `depends` pops the
-/// last link and saves (staying in EDIT), `Esc` discards only this field
-/// back to VIEW. `d` toggles done.
-/// EDIT keyboard. Three sub-states:
-/// - property selection (`editing`/`notes_open` false): `j`/`k` highlight,
-///   `Enter` edits the property (or opens the note list), `Esc` returns to
-///   the read-only inspector;
-/// - value editing (`editing` true): typing and pickers edit one property,
-///   `Enter` saves it and returns to selection, `Esc` discards that field;
-/// - notes (`notes_open` true): `j`/`k` select, `a` adds, `D` deletes,
-///   `Esc` returns to selection.
-///
-/// The annotation draft (`annotating`) owns typing before the note list.
+/// Popup keyboard. VIEW: `j/k` move, `e` edits the focused field, annotations
+/// inline (`a`, `[`/`]`, `D`). EDIT edits one field: `Tab`/arrows move the
+/// suggestion highlight, `Enter` saves, `Esc` discards to VIEW; `d` toggles done.
 fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     let state = app
         .popup
@@ -5527,20 +5201,14 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
 
     if editing {
         match code {
-            // Esc discards only the value being edited and returns to the
-            // property highlight; the inspector stays in EDIT.
             KeyCode::Esc => {
                 if app.revert_popup_field() {
                     app.set_toast("edits discarded".into());
                 }
             }
-            // Enter applies the highlighted suggestion (if any) then saves
-            // that property; popup stays in EDIT on the property list.
             KeyCode::Enter => {
                 let is_depends = app.popup.as_ref().is_some_and(|p| p.field == F_DEPENDS);
-                // Enter saves the draft. A highlighted picker row is applied
-                // first; with no highlight (NO_SUGGEST), typed values and
-                // Backspace edits save untouched.
+                // Enter saves; a highlighted picker row applies first (NO_SUGGEST saves typed text).
                 if is_depends {
                     let should_apply = match app.popup.as_ref() {
                         Some(p) => {
@@ -5578,8 +5246,6 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             KeyCode::Tab => step_popup_suggest(app, 1),
             KeyCode::Up => step_popup_suggest(app, -1),
             KeyCode::Down => step_popup_suggest(app, 1),
-            // Left/right move the text cursor inside the focused field.
-            // Fixed-list `depends`/`recur` have no cursor: nothing to move.
             KeyCode::Left => {
                 if app
                     .popup
@@ -5602,8 +5268,7 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                     }
                 }
             }
-            // Fixed-list `depends`: Backspace pops the last link but only
-            // Enter saves it, matching the edit model.
+            // Fixed-list `depends`: Backspace pops the last link; only Enter saves it.
             KeyCode::Backspace => {
                 if app.popup.as_ref().is_some_and(|p| p.field == F_DEPENDS) {
                     if let Some(p) = app.popup.as_mut() {
@@ -5617,8 +5282,6 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                         }
                     }
                 } else if app.popup.as_ref().is_some_and(|p| p.field == F_RECUR) {
-                    // Fixed-list `recur`: Backspace clears the draft; Enter
-                    // then saves the cleared value.
                     if let Some(p) = app.popup.as_mut() {
                         if !p.recur.is_empty() {
                             p.recur.clear();
@@ -5628,23 +5291,18 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                         }
                     }
                 } else if let Some(p) = app.popup.as_mut() {
-                    // Text fields only: `priority` cycles with `[`/`]` and
-                    // has no text caret, so Backspace leaves it alone.
                     if p.field == F_PRIO {
                         return;
                     }
                     let field = p.field;
                     let before = popup_field_text(p, field);
                     popup_backspace(p);
-                    // No-op edits leave no unsaved trace.
                     if popup_field_text(p, field) != before {
                         p.dirty = true;
                     }
                     p.suggest_idx = NO_SUGGEST;
                 }
             }
-            // Delete removes the char after the caret; fixed-list
-            // `depends`/`recur` and cycling `priority` have no text caret.
             KeyCode::Delete => {
                 if app.popup.as_ref().is_some_and(|p| {
                     p.field != F_DEPENDS && p.field != F_RECUR && p.field != F_PRIO
@@ -5665,11 +5323,9 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             {
                 let field = app.popup.as_ref().map(|p| p.field).unwrap_or(0);
                 if field == F_DEPENDS {
-                    // Fixed list: no manual typing; the highlight owns the pick.
                     return;
                 }
                 if field == F_RECUR && c != '[' && c != ']' {
-                    // Fixed list: no manual typing; `[`/`]` cycles below.
                     return;
                 }
                 if c == '[' || c == ']' {
@@ -5719,7 +5375,6 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                             }
                         }
                         F_RECUR => {
-                            // Cycle `"" → daily → weekly → monthly → yearly → ""`.
                             let order = ["", "daily", "weekly", "monthly", "yearly"];
                             if let Some(p) = app.popup.as_mut() {
                                 let cur = order
@@ -5764,8 +5419,6 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         return;
     }
 
-    // Property selection. `Enter` opens a value (or the note list for the
-    // annotations row); `Esc` leaves EDIT back to the read-only inspector.
     match code {
         KeyCode::Esc => app.exit_popup_edit(),
         KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
@@ -5802,7 +5455,6 @@ fn char_byte_index(text: &str, at: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-/// Insert `c` at char offset `at`; returns the caret after the insert.
 fn insert_char_at(text: &mut String, at: usize, c: char) -> usize {
     let at = at.min(text.chars().count());
     let byte = char_byte_index(text, at);
@@ -5810,7 +5462,6 @@ fn insert_char_at(text: &mut String, at: usize, c: char) -> usize {
     at + 1
 }
 
-/// Delete the char before `at`; returns the caret after the delete.
 fn delete_before(text: &mut String, at: usize) -> usize {
     let at = at.min(text.chars().count());
     if at == 0 {
@@ -5822,7 +5473,6 @@ fn delete_before(text: &mut String, at: usize) -> usize {
     at - 1
 }
 
-/// Delete the char at `at`; returns the clamped caret (unchanged).
 fn delete_at(text: &mut String, at: usize) -> usize {
     let at = at.min(text.chars().count());
     if at == text.chars().count() {
@@ -5834,22 +5484,17 @@ fn delete_at(text: &mut String, at: usize) -> usize {
     at
 }
 
-/// Move a char caret by `delta`, clamped into `text`.
 fn move_caret(text: &str, at: usize, delta: isize) -> usize {
     let len = text.chars().count() as isize;
     (at.min(len as usize) as isize + delta).clamp(0, len) as usize
 }
 
-/// Display width of the first `at` chars of `text`.
 fn caret_width(text: &str, at: usize) -> usize {
     text_width(&text.chars().take(at).collect::<String>())
 }
 
-/// Visible window of a typed input so long text scrolls instead of
-/// overflowing its box. Returns the visible slice and the caret's cell
-/// offset inside it. The window keeps the caret visible: it shows the head
-/// until the caret runs past `max`, then scrolls just enough to pin the
-/// caret at the right edge.
+/// Visible window of a typed input: the caret stays on-screen (window scrolls
+/// just enough to pin it at the right edge). Returns slice + caret cell offset.
 fn visible_input(text: &str, caret: usize, max: usize) -> (String, usize) {
     if max == 0 {
         return (String::new(), 0);
@@ -5861,7 +5506,6 @@ fn visible_input(text: &str, caret: usize, max: usize) -> (String, usize) {
     if total <= max {
         return (text.to_string(), caret_width(text, caret));
     }
-    // Advance the start until the caret fits inside the window.
     let mut start = 0;
     while start < caret {
         let w: usize = widths.iter().skip(start).take(caret - start).sum();
@@ -5870,7 +5514,6 @@ fn visible_input(text: &str, caret: usize, max: usize) -> (String, usize) {
         }
         start += 1;
     }
-    // Extend the end to fill the window.
     let mut used = 0;
     let mut end = start;
     while end < chars.len() {
@@ -5885,7 +5528,6 @@ fn visible_input(text: &str, caret: usize, max: usize) -> (String, usize) {
     (visible, caret_x.min(max.saturating_sub(1)))
 }
 
-/// Insert a char at the EDIT text cursor (char-based, end-clamped).
 fn popup_insert(p: &mut Popup, c: char) {
     p.clamp_cursor();
     let at = p.edit_cursor;
@@ -5893,7 +5535,6 @@ fn popup_insert(p: &mut Popup, c: char) {
     p.edit_cursor = next;
 }
 
-/// Delete the char before the EDIT text cursor.
 fn popup_backspace(p: &mut Popup) {
     p.clamp_cursor();
     let at = p.edit_cursor;
@@ -5901,7 +5542,6 @@ fn popup_backspace(p: &mut Popup) {
     p.edit_cursor = next;
 }
 
-/// Delete the char after the EDIT text cursor.
 fn popup_delete(p: &mut Popup) {
     p.clamp_cursor();
     let at = p.edit_cursor;
@@ -5913,14 +5553,12 @@ fn popup_delete(p: &mut Popup) {
 // rendering — sidebar, single-line table, and the split inspector
 // ---------------------------------------------------------------------------
 
-/// Table urgency: always one decimal like the mockup (`19.0`, `21.1`).
 fn urgency_short(urgency: f32) -> String {
     format!("{urgency:.1}")
 }
 
-/// Shorthand due label for the table: `12D OVR`, `TODAY`, `TMRW`, weekday
-/// (`FRI`), time (`12·09`) for today with a clock time, or `MM·DD` beyond a
-/// week. Absent due renders `—`.
+/// Table due shorthand: `12D OVR`, `TODAY`, `TMRW`, weekday (`FRI`), today
+/// with a time as `12·09`, `MM·DD` beyond a week; absent renders `—`.
 fn format_due_short(raw: Option<&str>, now: DateTime<Local>) -> String {
     let Some(iso) = raw else {
         return "—".into();
@@ -5971,7 +5609,6 @@ fn legacy_due_short(label: &str) -> String {
         return format!("{n}D OVR");
     }
     if lower.starts_with("today") {
-        // `today 17:00` -> `17·00`; plain `today` stays `TODAY`.
         if let Some((_, time)) = lower.split_once(' ') {
             let time = time.trim().replace(':', "·");
             if !time.is_empty() {
@@ -5988,11 +5625,9 @@ fn legacy_due_short(label: &str) -> String {
             return day.to_uppercase();
         }
     }
-    // Already short (`12·09`, `17·00`) or a calendar date: keep it uppercased.
     t.to_uppercase()
 }
 
-/// Table due text for one task, preferring the raw export timestamp.
 fn due_short_text(task: &Task) -> String {
     if let Some(raw) = task.due_raw.as_deref() {
         return format_due_short(Some(raw), Local::now());
@@ -6001,7 +5636,6 @@ fn due_short_text(task: &Task) -> String {
 }
 
 /// Table due color: overdue red, today orange, everything else dim.
-/// Mirrors the mockup while staying inside the default palette.
 fn due_short_color(task: &Task, theme: &Theme) -> Color {
     if is_overdue(task) {
         theme.red
@@ -6012,7 +5646,6 @@ fn due_short_color(task: &Task, theme: &Theme) -> Color {
     }
 }
 
-/// Colored due span when a task carries a real due label.
 fn due_span(task: &Task, theme: &Theme) -> Option<Span<'static>> {
     if task.due.is_empty() || task.due == "—" {
         return None;
@@ -6030,16 +5663,11 @@ fn due_span(task: &Task, theme: &Theme) -> Option<Span<'static>> {
     ))
 }
 
-/// Compact single-row relation: ` ID  desc · due`.
-/// Both BLOCKS and BLOCKED BY share it so the two sections stay identical.
-/// The ID column uses the shared `rel_id_width` and the description is
-/// padded so the due column starts at the same cell on every row.
-/// The description shrinks with `…` so due stays visible;
-/// the whole row never exceeds `width` and never wraps.
+/// Compact relation row (` ID  desc · due`), shared by BLOCKS/BLOCKED BY:
+/// fixed ID column and padded description keep every due at the same cell.
 fn rel_row(rel: &Task, width: usize, rel_id_width: usize, theme: &Theme) -> Line<'static> {
     let due = due_span(rel, theme);
     let due_w = due.as_ref().map(Span::width).unwrap_or(0);
-    // Leading blank + right-aligned ID + two spaces before the description.
     let prefix_w = 1 + rel_id_width + 2;
     let gap_w = if due.is_some() { 5 } else { 0 };
     let desc_w = width.saturating_sub(prefix_w + gap_w + due_w).max(1);
@@ -6064,8 +5692,7 @@ fn rel_row(rel: &Task, width: usize, rel_id_width: usize, theme: &Theme) -> Line
     Line::from(spans)
 }
 
-/// Column widths for the single-line table. `due_w` fits `12D OVR`,
-/// `urg_w` fits `21.1`; ID and project adapt to the visible rows.
+/// Column widths: `due_w` fits `12D OVR`, `urg_w` fits `21.1`; ID/project adapt.
 #[derive(Clone, Copy)]
 struct TableCols {
     id_w: usize,
@@ -6120,7 +5747,6 @@ fn table_columns(
     }
 }
 
-/// Left marker for the table: mint ▶ while active, else a priority bar.
 fn table_marker(task: &Task, theme: &Theme) -> (String, Color) {
     if task.active {
         ("▶ ".to_string(), theme.mint)
@@ -6129,7 +5755,6 @@ fn table_marker(task: &Task, theme: &Theme) -> (String, Color) {
     }
 }
 
-/// Pad `text` to exactly `width` cells (left- or right-aligned).
 fn pad_cell(text: &str, width: usize, right: bool) -> String {
     let len = text.chars().count();
     if len >= width {
@@ -6143,9 +5768,8 @@ fn pad_cell(text: &str, width: usize, right: bool) -> String {
     }
 }
 
-/// Single-line task row: `▍ ID  desc #tags ↻ recur  project  due  urg`.
-/// Tags and recur stay dimmed inline after the description; blocked tasks
-/// dim their description. The cursor row inverts (light background).
+/// Single-line task row (`▍ ID  desc #tags ↻ recur  project  due  urg`): tags/
+/// recur dimmed inline, blocked descriptions dimmed, cursor row inverted.
 #[allow(clippy::too_many_arguments)]
 fn task_row(
     task: &Task,
@@ -6190,16 +5814,12 @@ fn task_row(
     }
     let suffix_w = tags_part.chars().count() + recur_part.chars().count();
 
-    // Fixed chrome around TASK: marker + ID + gaps + PROJECT + DUE + URG.
-    // Compact mode hides PROJECT, DUE, and URG so the description keeps
-    // its width on narrow terminals with the inspector open.
+    // Compact mode hides PROJECT/DUE/URG so the description keeps its width.
     let mut chrome = 2 + cols.id_w + 2;
     if !compact {
         chrome += 2 + 2 + cols.due_w + 2 + cols.urg_w;
         if !hide_project {
             chrome += cols.proj_w + 2;
-        } else {
-            // No project column: no gap for it.
         }
     }
     let task_w = width.saturating_sub(chrome).max(1);
@@ -6220,9 +5840,7 @@ fn task_row(
     } else {
         theme.ink
     };
-    // Tags and recur get their own hues so they pop against the dim
-    // description: cyan `#tags`, blue `↻ recur`. The inverted cursor row
-    // keeps everything dark-on-light for contrast.
+    // Tags/recur get their own hues; the inverted cursor row stays dark-on-light.
     let tags_fg = if cursor { dark } else { theme.cyan };
     let recur_fg = if cursor { dark } else { theme.blue };
     let id_fg = if cursor { dark } else { theme.dim };
@@ -6254,9 +5872,7 @@ fn task_row(
         (pad_cell(&task.project, cols.proj_w, false), fg)
     };
 
-    // The left marker doubles as the selected-row accent stripe: on the
-    // inverted cursor row it renders as a solid block of its own hue
-    // (mint for active, priority color otherwise) instead of dark-on-light.
+    // On the inverted cursor row the marker is a solid block of its own hue.
     let (mark_fg, mark_bg) = if cursor {
         (mark_color, mark_color)
     } else {
@@ -6277,14 +5893,12 @@ fn task_row(
         Span::styled(tags_shown, Style::default().fg(tags_fg).bg(bg)),
         Span::styled(recur_shown, Style::default().fg(recur_fg).bg(bg)),
     ];
-    // Fill the TASK cell so PROJECT starts at a fixed column.
     let used_task = text_width(&spans[3].content)
         + text_width(&spans[4].content)
         + text_width(&spans[5].content);
     if used_task < task_w {
         spans.push(Span::raw(" ".repeat(task_w - used_task)));
     }
-    // Ensure the filler above also carries the row background.
     if let Some(last) = spans.last_mut() {
         if last.content.starts_with(' ') && last.style.bg.is_none() {
             last.style.bg = Some(bg);
@@ -6305,7 +5919,6 @@ fn task_row(
     line
 }
 
-/// Dimmed completed row adapted to the table: same columns, struck desc.
 #[allow(clippy::too_many_arguments)]
 fn completed_row(
     task: &Task,
@@ -6379,14 +5992,12 @@ fn completed_row(
     line
 }
 
-/// Display width of `text` in terminal cells (wide glyphs count twice).
 fn text_width(text: &str) -> usize {
     Span::raw(text).width()
 }
 
-/// Put the real terminal cursor on a typing caret. `x` is a cell offset
-/// from `area.x`; `y` is the absolute row. The caret is clamped inside
-/// `area`, so long text clips instead of pushing the cursor past the pane.
+/// Place the terminal caret for a typing field (`x` = cell offset in `area`).
+/// Clamped inside `area`, so long text clips instead of leaving the pane.
 fn place_cursor(f: &mut ratatui::Frame, area: Rect, x: usize, y: usize) {
     if area.is_empty() || y < area.y as usize || y >= area.bottom() as usize {
         return;
@@ -6395,43 +6006,26 @@ fn place_cursor(f: &mut ratatui::Frame, area: Rect, x: usize, y: usize) {
     f.set_cursor_position((x as u16, y as u16));
 }
 
-/// Smallest terminal that still renders a usable pane: a single list needs
-/// ~30 columns for `ID TASK DUE URG` plus its frame, and header (2) +
-/// footer (2) + a minimal body (10, so the sidebar nav + ACTIVE box fit)
-/// need 14 rows. Below either, `render` shows a centered
-/// "Not enough space" error instead of a squeezed UI.
+/// Smallest usable terminal (~30 cols for `ID TASK DUE URG` + frame; 14 rows
+/// for header/footer + a minimal body). Below either, `render` shows a centered
+/// "Not enough space" error.
 const MIN_WIDTH: u16 = 30;
 const MIN_HEIGHT: u16 = 14;
-/// Minimum width for the side-by-side inspector. Narrower terminals use a
-/// centered overlay so the list never collapses.
 const SPLIT_MIN_WIDTH: u16 = 100;
-/// Width of the inspector pane in the split layout.
 const INSPECTOR_WIDTH: u16 = 54;
-/// Blank gutter between the list and the inspector. Matches the sidebar gap
-/// so both panes sit the same distance from the task list.
 const INSPECTOR_GAP: u16 = SIDEBAR_GAP;
-/// Fixed width of the left sidebar (Inbox/Today/All / PROJECTS / TAGS + ACTIVE).
-/// Narrowed for the table redesign so the center keeps more columns.
 const SIDEBAR_WIDTH: u16 = 22;
-/// Blank gutter between the sidebar and the task list.
 const SIDEBAR_GAP: u16 = 2;
-/// Fixed height of the display-only ACTIVE box at the sidebar bottom.
 const SIDEBAR_ACTIVE_H: u16 = 8;
-/// Minimum width that fits sidebar + list + inspector side by side without
-/// squeezing any pane below its usable minimum: `22 + 2 + 30 + 2 + 54 + 2`.
-/// Below this with the inspector open, `render` shows only the focused
-/// pane instead of squeezing all three.
+/// Minimum width fitting sidebar + list + inspector (`22 + 2 + 30 + 2 + 54 + 2`);
+/// below it (inspector open) `render` shows only the focused pane.
 const THREE_PANE_MIN_WIDTH: u16 =
     SIDEBAR_WIDTH + SIDEBAR_GAP + 30 + INSPECTOR_GAP + INSPECTOR_WIDTH + 2;
-/// Terminal width at or below which the task list hides its PROJECT, DUE,
-/// and URG columns while the inspector is open side by side, so the
-/// description stays readable. Single-pane fallbacks (only one of the
-/// sidebar, list, or inspector visible) keep their full layout.
+/// At/below this width the list hides PROJECT/DUE/URG while the inspector is
+/// side by side; single-pane fallbacks keep full columns.
 const COMPACT_LIST_MAX_WIDTH: u16 = 130;
 
-/// Background auto-sync default. The `run()` event loop runs
-/// `task sync` plus a re-export when the stored interval passes with no key
-/// pending. Overridden at startup by `SIAP_SYNC_INTERVAL`.
+/// Background auto-sync default; overridden by `SIAP_SYNC_INTERVAL`.
 const SYNC_TICK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Resolve the idle tick period from a raw `SIAP_SYNC_INTERVAL` value.
@@ -6449,7 +6043,6 @@ fn resolve_sync_interval(raw: Option<&str>) -> Option<Duration> {
     }
 }
 
-/// Read `SIAP_SYNC_INTERVAL` from the process environment once at startup.
 fn sync_interval_from_env() -> Option<Duration> {
     resolve_sync_interval(std::env::var("SIAP_SYNC_INTERVAL").ok().as_deref())
 }
@@ -6463,9 +6056,7 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
-/// Fit a row's spans into exactly `max` cells: truncate the tail when too
-/// long, pad with spaces when too short. Keeps the add-box `│` borders in a
-/// fixed column so long chips can never push the right border off-screen.
+/// Fit spans into exactly `max` cells (truncate or pad), keeping borders fixed.
 fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     let total = spans_width(&spans);
     if total == max {
@@ -6497,7 +6088,6 @@ fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     out
 }
 
-/// A line with `left` at the start and `right` flush against `width`.
 fn join_right(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let mut spans = left;
     let gap = width.saturating_sub(spans_width(&spans) + spans_width(&right));
@@ -6531,25 +6121,13 @@ fn render(f: &mut ratatui::Frame, app: &App) {
 
     render_header(f, rows[0], app);
 
-    // Compact list hides PROJECT/DUE/URG while the inspector shares the
-    // terminal at 130 columns or below, so the description stays readable.
-    // Single-pane fallbacks show only one pane full-width, so they keep
-    // the full columns.
     let compact_list = app.popup.is_some()
         && area.width <= COMPACT_LIST_MAX_WIDTH
         && area.width >= THREE_PANE_MIN_WIDTH;
 
-    // Single-pane fallback keeps one focused pane at a usable width instead
-    // of squeezing sidebar + list + inspector into a narrow pane. The
-    // inspector only ever overwrites the list: with no popup a narrow pane
-    // shows the sidebar when it owns the keys, else the list; with a popup
-    // it shows the sidebar when focused, else the inspector (VIEW follows
-    // the list cursor, EDIT owns the keys).
+    // Single-pane fallback: show only the focused pane, never squeeze all three.
     if let Some(p) = &app.popup {
         if area.width >= THREE_PANE_MIN_WIDTH {
-            // Left sidebar owns navigation; the center keeps the previous
-            // list/inspector split. Narrow terminals drop the sidebar first
-            // so the task list never squeezes below a usable width.
             let show_sidebar = area.width >= 80;
             let center = if show_sidebar {
                 let body = Layout::default()
@@ -6567,9 +6145,6 @@ fn render(f: &mut ratatui::Frame, app: &App) {
                 rows[1]
             };
 
-            // The inspector is a split pane on normal terminals and a
-            // centered overlay on narrow ones, so the list always keeps a
-            // usable width.
             let split = area.width >= SPLIT_MIN_WIDTH;
             if split {
                 let body = Layout::default()
@@ -6646,8 +6221,7 @@ fn render(f: &mut ratatui::Frame, app: &App) {
     }
 }
 
-/// Centered error shown when the pane is too small for even one usable
-/// pane: narrower than `MIN_WIDTH` or shorter than `MIN_HEIGHT`.
+/// Centered error when the pane is below `MIN_WIDTH`/`MIN_HEIGHT`.
 fn render_not_enough_space(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(Clear, area);
     f.render_widget(
@@ -6681,9 +6255,7 @@ fn render_not_enough_space(f: &mut ratatui::Frame, area: Rect, app: &App) {
     );
 }
 
-/// Slim top bar for the sidebar layout: `TASKS / <VIEW>` on the left,
-/// `open · due · active · sync` totals on the right. Navigation lives in
-/// the left sidebar; the header only names the current view.
+/// Top bar: `TASKS / <VIEW>` left, `open · due · active · sync` totals right.
 fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let width = area.width as usize;
     let title = match &app.view {
@@ -6751,9 +6323,7 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     );
 }
 
-/// Left navigation: Inbox/Today/All, PROJECTS and TAGS (each headed by a
-/// cursorable hide-empty toggle), plus a display-only ACTIVE timer box
-/// pinned at the bottom.
+/// Left navigation: Inbox/Today/All, PROJECTS/TAGS toggle headers, ACTIVE box.
 fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App) {
     if area.width < 10 || area.height < 10 {
         return;
@@ -6766,8 +6336,7 @@ fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App) {
     render_sidebar_active(f, rows[1], app);
 }
 
-/// One selectable sidebar row with a left active bar and a right count.
-/// Active views render orange; the focused cursor adds a tinted background.
+/// One sidebar row: left active bar, right count; active views orange.
 fn sidebar_nav_row(
     app: &App,
     label: String,
@@ -6811,11 +6380,8 @@ fn sidebar_nav_row(
     }))
 }
 
-/// One section-header button. The right-hand label spells out what `Enter`
-/// does next: `hide empty` while all rows show, `show all` while empty rows
-/// are hidden. The section label uses the view rows' `ink` (bright on the
-/// cursor); the action label stays dim like a row count. The normal cursor
-/// tint marks it as the sidebar's current stop.
+/// Section-header button: right label reads `hide empty`/`show all` for what
+/// `Enter` does next.
 fn sidebar_toggle_row(
     app: &App,
     label: &str,
@@ -6830,8 +6396,7 @@ fn sidebar_toggle_row(
     };
     let action = if filtered { "show all" } else { "hide empty" };
     let action_fg = app.theme.dim;
-    // No leading indent: `PROJECTS` + `hide empty` plus their gap fill all
-    // 19 columns, so an indent would push the action label off the row.
+    // No leading indent: `PROJECTS` + `hide empty` already fill all 19 columns.
     let left = vec![Span::styled(
         label.to_string(),
         Style::default().fg(label_fg),
@@ -6848,12 +6413,9 @@ fn sidebar_blank(theme: &Theme) -> ListItem<'static> {
     ListItem::new(Line::default()).style(Style::default().bg(theme.background))
 }
 
-/// Translate a list viewport offset into ratatui's scrollbar position space.
-///
-/// A `ListState` offset tops out at `total - viewport` (last row at the
-/// bottom), while ratatui only puts the scrollbar thumb at the track end at
-/// `position == total - 1` (last row at the top). Stretch the offset across
-/// that range so the thumb reaches both ends of the track.
+/// Translate a list viewport offset into ratatui scrollbar space: ratatui puts
+/// the thumb at the track end only at `position == total - 1`, while a
+/// `ListState` offset tops out at `total - viewport` — stretch across the range.
 fn scrollbar_position(offset: usize, total: usize, viewport: usize) -> usize {
     let max_offset = total.saturating_sub(viewport);
     if max_offset == 0 {
@@ -6863,7 +6425,6 @@ fn scrollbar_position(offset: usize, total: usize, viewport: usize) -> usize {
 }
 
 fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    // Focused nav brightens like EDIT; the ACTIVE box below stays hairline.
     let border = if app.sidebar_has_focus() {
         app.theme.ink2
     } else {
@@ -6879,8 +6440,7 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
     if inner.width < 8 || inner.height == 0 {
         return;
     }
-    // Last column is the scrollbar gutter so rows share one right edge
-    // whether the bar shows or not.
+    // Last column is the scrollbar gutter, so rows share one right edge.
     let rows_width = inner.width.saturating_sub(1).max(1) as usize;
     let rows_area = Rect::new(inner.x, inner.y, rows_width as u16, inner.height);
     let bar_area = Rect::new(
@@ -6892,8 +6452,7 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let inner_w = rows_width;
     let rows = app.sidebar_rows();
     let mut items: Vec<ListItem> = Vec::new();
-    // Item index for each cursor row, so the scroll offset can keep the
-    // highlighted row visible (section headers included).
+    // Item index per cursor row, so the scroll offset keeps the row visible.
     let mut row_item: Vec<usize> = vec![0; rows.len()];
     for (i, row) in rows.iter().enumerate() {
         match row {
@@ -6923,7 +6482,6 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     SidebarToggle::Projects => ("PROJECTS", app.hide_empty_projects),
                     SidebarToggle::Tags => ("TAGS", app.hide_empty_tags),
                 };
-                // One blank line above each section keeps the groups apart.
                 items.push(sidebar_blank(&app.theme));
                 row_item[i] = items.len();
                 items.push(sidebar_toggle_row(
@@ -6936,7 +6494,6 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
             }
         }
     }
-    // Scroll the nav box so the sidebar cursor stays visible.
     let viewport = rows_area.height as usize;
     let cursor_item = row_item
         .get(app.sidebar_idx.min(row_item.len().saturating_sub(1)))
@@ -6949,8 +6506,7 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
         offset = cursor_item + 1 - viewport;
     }
     offset = offset.min(items.len().saturating_sub(1));
-    // Snap back to the very top when the cursor sits on the first stop so
-    // the scrollbar reaches the top with the first row.
+    // Snap to the top on the first stop, so the scrollbar reaches it with row one.
     let first_nav_item = row_item.iter().copied().min().unwrap_or(0);
     if cursor_item == first_nav_item {
         offset = 0;
@@ -6960,9 +6516,7 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let total = items.len();
     f.render_stateful_widget(List::new(items), rows_area, &mut state);
     if total > viewport && !bar_area.is_empty() {
-        // The thumb reflects the viewport offset (not the cursor row), so
-        // it reaches both ends of the track and stays still while the
-        // cursor moves inside the visible window.
+        // The thumb follows the viewport offset, not the cursor row.
         let mut sb = ScrollbarState::new(total)
             .position(scrollbar_position(offset, total, viewport))
             .viewport_content_length(viewport);
@@ -7047,10 +6601,8 @@ fn render_sidebar_active(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(List::new(lines), inner);
 }
 
-/// Mockup font style for the static footer key hints: each `·`-separated
-/// segment renders its leading key chord in bright bold with the action
-/// uppercased in the hint color. Only static hints go through here; toasts,
-/// prompts, selections, and user input render untouched.
+/// Footer key hints: each `·` segment's leading chord is bright bold, the
+/// action uppercased in the hint color. Static hints only.
 fn footer_key_spans(hint: &str, key_fg: Color, rest_fg: Color) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     for (i, seg) in hint.split('·').enumerate() {
@@ -7078,8 +6630,7 @@ fn footer_key_spans(hint: &str, key_fg: Color, rest_fg: Color) -> Vec<Span<'stat
     out
 }
 
-/// Sidebar footer hint; calling out `Enter` only on a section button keeps
-/// the toggle discoverable without advertising it on every view row.
+/// Sidebar footer hint: `Enter` is called out only on a section button.
 fn sidebar_footer_hint(app: &App) -> String {
     if app.sidebar_cursor_on_toggle() {
         "SIDEBAR · Enter toggle · h/j/k/l move".to_string()
@@ -7088,8 +6639,7 @@ fn sidebar_footer_hint(app: &App) -> String {
     }
 }
 
-/// Contextual hints and the cursor position. A toast or a
-/// pending action temporarily replaces the key hints so it stays visible.
+/// Contextual hints + cursor position; a toast/pending action replaces hints.
 fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let width = area.width as usize;
     f.render_widget(
@@ -7111,7 +6661,6 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
         })
         .map(|(i, n)| format!("{i:02} / {n:02}"))
         .unwrap_or_default();
-    // Section prompt buffer scrolls so long names keep the caret on-screen.
     let section_visible: Option<(String, usize)> = app.section_prompt.as_ref().map(|p| {
         let prefix = section_prompt_prefix(p);
         let suffix = " · Enter save · esc cancel";
@@ -7138,7 +6687,6 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
         app.toast.clone()
     } else if let Some(p) = &app.popup {
         match p.mode {
-            // VIEW is read-only: the list (or sidebar) owns the keys.
             PopupMode::View => {
                 if app.sidebar_focus {
                     sidebar_footer_hint(app)
@@ -7207,8 +6755,6 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
         "h/j/k/l move · Enter open · a new · d done · s start · D delete · u undo · e edit · / search · ? help · q quit"
             .to_string()
     };
-    // Mockup font style covers the static key hints only; toasts, prompts,
-    // selections, and user input keep their literal text and single color.
     let dynamic = section_visible.is_some()
         || app.confirm_delete.is_some()
         || !app.selected.is_empty()
@@ -7243,9 +6789,7 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     }
 }
 
-/// Search field. Reuses the add-box rounded boundary: line-color
-/// corners/rules with a black fill, no icon and no right hint. Empty shows
-/// the dim `Type to search…` placeholder; typed text scrolls bright.
+/// Search field: add-box rounded boundary, dim `Type to search…` when empty.
 fn render_search_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<(usize, usize)> {
     let inner_w = width.saturating_sub(2);
     let corners = |l: &'static str, r: &'static str| {
@@ -7283,13 +6827,9 @@ fn render_search_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Opti
     Some((base + 1, 1 + caret_x))
 }
 
-/// Quick-add field. Collapsed it is a single tinted capture row; focused it
-/// expands into description, attribute chips, a contextual input, and the
-/// picker list. Description keeps immediate focus; trigger chars jump to a
-/// picker, and only the focused picker's hints render.
+/// Quick-add field: collapsed = tinted capture row; focused = description,
+/// attribute chips, contextual input, picker list (desc keeps immediate focus).
 fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<(usize, usize)> {
-    // Shared rounded boundary: line-color corners/rules, black fill. Both the
-    // collapsed capture row and the expanded input mode live inside it.
     let inner_w = width.saturating_sub(2);
     let corners = |l: &'static str, r: &'static str| {
         Line::from(vec![
@@ -7299,8 +6839,6 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
         ])
     };
     if !app.add_mode {
-        // Outlined capture box with no fill: the line-color boundary carries
-        // the shape, the background stays black like the list.
         items.push(
             ListItem::new(corners("╭", "╮")).style(Style::default().bg(app.theme.background)),
         );
@@ -7323,11 +6861,8 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
     }
     let d = &app.add;
     let on = |f: AddFocus| d.focus == f;
-    // Content rows are collected first, then framed in the shared rounded
-    // boundary: black fill everywhere, tint only on the focused row.
     let mut body: Vec<(Vec<Span<'static>>, Style)> = Vec::new();
-    // Typed description scrolls horizontally so the caret stays visible
-    // instead of pushing the right border off-screen.
+    // Typed description scrolls horizontally so the caret stays visible.
     let desc_max = inner_w.saturating_sub(2);
     let (desc_visible, desc_caret_x) = if d.desc.is_empty() && d.focus != AddFocus::Desc {
         ("Describe the task…".to_string(), 0)
@@ -7358,8 +6893,7 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
     } else {
         None
     };
-    // Attribute chips: unset stays grey, set values take unique colors so
-    // the row itself shows what the task already carries.
+    // Attribute chips: unset grey, set values in unique colors.
     let (tag_chip, tag_color) = if d.tags.is_empty() {
         ("# tags".to_string(), app.theme.dim)
     } else {
@@ -7442,9 +6976,7 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
     ));
     body.push((chips, Style::default().bg(app.theme.background)));
     if d.focus != AddFocus::Desc {
-        // Contextual input: grey example text while the filter is empty,
-        // vanishing as soon as the user types. The preset list still
-        // renders below. Same examples as the inspector editor.
+        // Contextual input: grey example text while empty (same examples as EDIT).
         let (input, example) = if !d.filter.is_empty() {
             (d.filter.clone(), false)
         } else {
@@ -7452,15 +6984,11 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
                 AddFocus::Tags => (CTX_EXAMPLE_TAGS.to_string(), true),
                 AddFocus::Due => (CTX_EXAMPLE_DUE.to_string(), true),
                 AddFocus::Project => (CTX_EXAMPLE_PROJECT.to_string(), true),
-                // Fixed-list depends has no text input: no example line,
-                // like priority and the + more menu.
                 _ => (String::new(), false),
             }
         };
         if !input.is_empty() {
             let row = body.len();
-            // Typed filters scroll so long custom tags/dates/projects keep
-            // the caret on-screen; grey examples never take a caret.
             let (visible, caret_x) = if example {
                 (input.clone(), 0)
             } else {
@@ -7532,9 +7060,7 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
             ));
         }
     }
-    // Frame the input mode in the shared boundary: top rule, every content
-    // row with line-color sides, bottom rule. The terminal caret shifts one cell
-    // right for the left border.
+    // The terminal caret shifts one cell right for the left border.
     items.push(ListItem::new(corners("╭", "╮")).style(Style::default().bg(app.theme.background)));
     let base = items.len();
     for (spans, style) in body {
@@ -7547,10 +7073,8 @@ fn render_add_box(items: &mut Vec<ListItem>, app: &App, width: usize) -> Option<
     caret.map(|(row, x)| (base + row, x + 1))
 }
 
-/// Section groups for a sectioned view: every registry section in order,
-/// including empty ones, then any unknown values. Unsectioned tasks are NOT
-/// a group here; project views render them as a flat list above these
-/// headers. Rows are indices into the flat cursor order.
+/// Section groups in registry order incl. empty sections, then unknown values.
+/// Unsectioned tasks are NOT a group (flat list above the headers in project views).
 fn section_groups(app: &App, ids: &[String]) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for section in &app.sections {
@@ -7565,8 +7089,7 @@ fn section_groups(app: &App, ids: &[String]) -> Vec<(String, Vec<usize>)> {
             .collect();
         groups.push((section.to_uppercase(), rows));
     }
-    // Defensive: a value not yet in the registry (direct test fixtures)
-    // still renders after the known sections instead of disappearing.
+    // Defensive: an unregistered value (direct fixtures) renders last, not nowhere.
     for (i, id) in ids.iter().enumerate() {
         let Some(t) = app.task(id) else { continue };
         if t.section.trim().is_empty()
@@ -7586,10 +7109,8 @@ fn section_groups(app: &App, ids: &[String]) -> Vec<(String, Vec<usize>)> {
     groups
 }
 
-/// Section under the list cursor for section-aware quick-add. Project views
-/// only: a section header contributes its registry name (original casing),
-/// a task contributes its own section; everywhere else (including the
-/// COMPLETED tail) contributes no section.
+/// Section under the cursor for quick-add (project views only): a header gives
+/// its registry name, a task its own section, else none.
 fn cursor_section(app: &App) -> String {
     if !matches!(app.view, View::Project(_)) {
         return String::new();
@@ -7607,11 +7128,8 @@ fn cursor_section(app: &App) -> String {
 }
 
 fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
-    // Focused list brightens like EDIT; the view panel heading
-    // is a line of its own above the add box, then column labels, rows, and
-    // position.
-    // NOTE: `inner` must come from the bordered `block`, not a default
-    // `Block` (whose `inner()` is a no-op that would overpaint the borders).
+    // `inner` must come from the bordered `block`: a default `Block`'s `inner()`
+    // is a no-op that would overpaint the borders.
     let border = if app.list_has_focus() {
         app.theme.ink2
     } else {
@@ -7628,8 +7146,7 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
         return;
     }
     let width = inner.width as usize;
-    // The last column is the scrollbar gutter: rows, headers, and the add
-    // box all share one right edge so nothing jumps when the bar appears.
+    // Last column is the scrollbar gutter, shared by rows, headers, and add box.
     let rows_width = width.saturating_sub(1).max(1);
 
     let ids = app.open_rows();
@@ -7638,7 +7155,6 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
     let hide_project = matches!(app.view, View::Project(_)) || compact;
     let cols = table_columns(app, &ids, &done, hide_project, compact);
 
-    // Fixed header: panel heading, add/search field, column labels.
     let mut header: Vec<ListItem> = Vec::new();
     let mut header_caret: Option<(usize, usize)> = None;
     header.push(
@@ -7651,8 +7167,7 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
         .style(Style::default().bg(app.theme.background)),
     );
     if app.view == View::Search {
-        // The search box reuses the add-box rounded boundary; the caret
-        // follows the middle row. The query box stays focused in Search.
+        // The search-box caret follows the middle row.
         if let Some((row, x)) = render_search_box(&mut header, app, rows_width) {
             header_caret = Some((row, x));
         }
@@ -7660,8 +7175,6 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
         header_caret = Some((row, x));
     }
 
-    // Column labels aligned to the same cells as the rows.
-    // Compact mode keeps only ID + TASK so the description stays readable.
     let col_header = {
         let id_h = pad_cell("ID", cols.id_w, true);
         let mut spans = vec![
@@ -7678,7 +7191,6 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
         } else {
             let urg_h = pad_cell("URG ↓", cols.urg_w, true);
             let due_h = pad_cell("DUE", cols.due_w, false);
-            // TASK filler is implicit: pad the label row to the full width.
             let mut chrome = 2 + cols.id_w + 2 + 2 + 2 + cols.due_w + 2 + cols.urg_w + "TASK".len();
             if !hide_project {
                 chrome += cols.proj_w + 2;
@@ -7700,7 +7212,6 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
     };
     header.push(col_header);
 
-    // Position line pinned to the bottom inside the frame.
     let position = app
         .cursor_id()
         .and_then(|id| {
@@ -7730,7 +7241,6 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
         inner.width,
         inner.height.saturating_sub(header_h + pos_h),
     );
-    // Rows live left of the scrollbar gutter; the bar owns the last column.
     let rows_area = Rect::new(
         task_area.x,
         task_area.y,
@@ -7787,12 +7297,9 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
         ListItem::new(Line::from(vec![Span::raw("")]))
             .style(Style::default().bg(app.theme.background))
     };
-    // Dense rows: no gaps between consecutive task rows. One blank line
-    // above each section header (and above COMPLETED) so the groups read
-    // apart without breathing inside the rows themselves.
+    // Dense rows (no gaps); one blank line above each section/COMPLETED header.
     for (nav_idx, row) in nav.iter().enumerate() {
-        // While the add box is open the terminal caret owns focus; the list
-        // cursor highlight hides so only the add box carries a background.
+        // While the add box is open, the list cursor highlight hides.
         let cur = nav_idx == app.cursor && !app.add_mode;
         match row {
             NavRow::SectionHeader(label) => {
@@ -7854,9 +7361,7 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
                         .style(Style::default().bg(app.theme.background)),
                 );
                 heights.push(1);
-                // One nav row owns two display rows (rule + header); seat
-                // the cursor on the header so it stays visible and the
-                // scrollbar can reach the bottom.
+                // One nav row owns two display rows (rule + header): seat on the header.
                 nav_items[nav_idx] = items.len();
                 let arrow = if app.is_collapsed("COMPLETED") {
                     "▸"
@@ -7905,10 +7410,8 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
     if items.is_empty() {
         return;
     }
-    // Keep the cursor item fully visible. The offset persists between
-    // frames so moving up scrolls one row at a time instead of jumping
-    // back to the top, and the last row can sit at the very bottom so the
-    // scrollbar thumb reaches the end.
+    // Keep the cursor item visible; the persistent offset scrolls one row at a
+    // time moving up and lets the last row sit at the very bottom.
     let viewport = rows_area.height as usize;
     let cursor_item = nav_items.get(app.cursor).copied().unwrap_or(0);
     let mut offset = app.list_offset.get().min(items.len().saturating_sub(1));
@@ -7925,10 +7428,7 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
     app.list_offset.set(offset);
     let mut state = ListState::default().with_offset(offset);
     f.render_stateful_widget(List::new(items), rows_area, &mut state);
-    // Scrollbar in the reserved gutter: only when content overflows.
-    // Position it from the viewport offset, not the cursor row, so it
-    // advances with the rows and only reaches the bottom once the list is
-    // scrolled all the way there.
+    // Scrollbar in the gutter, only on overflow, positioned from the viewport offset.
     let total: usize = heights.iter().sum();
     if total > viewport && !bar_area.is_empty() {
         let mut sb = ScrollbarState::new(total)
@@ -7952,9 +7452,8 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
 // popup rendering
 // ---------------------------------------------------------------------------
 
-/// Inspector identity label: numeric short IDs pad to two digits (`03`) to
-/// match the mockup, while UUID-only tasks keep their eight-char prefix.
-/// The task list keeps its unpadded IDs.
+/// Inspector ID label: short IDs pad to two digits (`03`); UUID-only tasks
+/// keep their 8-char prefix (the list keeps unpadded IDs).
 fn inspector_id_text(t: &Task) -> String {
     match t.short_id {
         Some(id) => format!("{id:02}"),
@@ -7962,8 +7461,7 @@ fn inspector_id_text(t: &Task) -> String {
     }
 }
 
-/// Largest urgency across all loaded tasks. The inspector bar scales to
-/// this value so `/ {max}` always reflects the current list.
+/// Largest urgency across loaded tasks; the inspector bar scales to it.
 fn inspector_max_urgency(app: &App) -> f32 {
     let mut max = 0.0_f32;
     for t in &app.tasks {
@@ -7978,8 +7476,6 @@ fn inspector_max_urgency(app: &App) -> f32 {
     }
 }
 
-/// Compact max label: whole numbers render without decimals (`25`),
-/// fractional ones keep one decimal (`21.1`).
 fn format_urg_max(v: f32) -> String {
     if (v - v.round()).abs() < 0.05 {
         format!("{:.0}", v)
@@ -7988,7 +7484,6 @@ fn format_urg_max(v: f32) -> String {
     }
 }
 
-/// Overdue pill text (`12D OVERDUE`). `None` when the task is not overdue.
 fn overdue_pill_text(t: &Task) -> Option<String> {
     if !is_overdue(t) {
         return None;
@@ -8008,8 +7503,6 @@ fn overdue_pill_text(t: &Task) -> Option<String> {
     }
 }
 
-/// Calendar date (`YYYY-MM-DD`) for the DUE row, falling back to the
-/// friendly label and finally `—` when absent.
 fn inspector_due_text(t: &Task) -> String {
     if let Some(raw) = t.due_raw.as_deref() {
         if let Some(utc) = parse_task_datetime(raw) {
@@ -8024,8 +7517,7 @@ fn inspector_due_text(t: &Task) -> String {
     }
 }
 
-/// Simple word wrap for the inspector title. Long words break hard so the
-/// pane never overflows; words keep together otherwise.
+/// Word wrap for the inspector title; long words break hard, never overflow.
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
@@ -8075,12 +7567,10 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Shared frame for the split inspector and the narrow-terminal overlay.
+/// Shared frame for split inspector and narrow-terminal overlay.
 fn render_inspector_frame(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &App) {
     f.render_widget(Clear, area);
-    // EDIT owns the keyboard, so its frame brightens and the list/sidebar
-    // dim; the read-only VIEW keeps the hairline border while the focused
-    // list/sidebar holds its own bright border.
+    // EDIT brightens its frame and dims list/sidebar; read-only VIEW keeps hairline.
     let border = if p.mode == PopupMode::Edit {
         app.theme.ink2
     } else {
@@ -8112,23 +7602,17 @@ fn render_inspector_frame(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &A
     render_inspector_body(f, area, p, app);
 }
 
-/// Right-hand split pane used at normal terminal widths.
 fn render_inspector(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &App) {
     render_inspector_frame(f, area, p, app);
 }
 
-/// Full-screen detail overlay used when the terminal is too narrow to split.
 fn render_popup(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &App) {
     render_inspector_frame(f, area, p, app);
 }
 
-/// Mockup VIEW: ID/status, wrapped title, tags, pills, urgency bar,
-/// DUE/DEPENDS/RECUR, annotations, and BLOCKED BY/BLOCKS.
-///
-/// `j/k` still move `p.field` so `e` edits the matching field at once; the
-/// focused row brightens instead of carrying a marker, keeping the mockup's
-/// flush-left alignment. EDIT keeps the classic field list below and is
-/// untouched by this layout.
+/// VIEW body: ID/status, wrapped title, tags, pills, urgency bar, DUE/DEPENDS/
+/// RECUR, annotations, BLOCKED BY/BLOCKS. `j/k` still move `p.field` so `e`
+/// edits the matching field; the focused row brightens, no marker.
 fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &App) {
     let inner = Rect::new(
         area.x + 2,
@@ -8153,8 +7637,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
     let mut lines: Vec<ListItem> = Vec::new();
     let bg = Style::default().bg(app.theme.background);
 
-    // ID + status in a single grey tone. VIEW is read-only, so no unsaved
-    // marker ever appears here.
     {
         let spans = vec![
             Span::styled("ID ", Style::default().fg(app.theme.dim)),
@@ -8167,8 +7649,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
 
     lines.push(ListItem::new(Line::from(vec![Span::raw("")])).style(bg));
 
-    // The wrapped description is the mockup title. VIEW has no property
-    // cursor, so every row keeps its static color.
     for chunk in wrap_text(&desc, width) {
         lines.push(
             ListItem::new(Line::from(vec![Span::styled(
@@ -8183,7 +7663,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
 
     lines.push(ListItem::new(Line::from(vec![Span::raw("")])).style(bg));
 
-    // Tags are display-only; editing lives in EDIT.
     if !tags.is_empty() {
         let joined = tags
             .iter()
@@ -8201,7 +7680,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
         }
     }
 
-    // Pills: PRI always, OVERDUE only when overdue, project only when set.
     {
         let mut spans = vec![Span::styled(
             format!(" PRI {} ", prio_label(prio)),
@@ -8233,7 +7711,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
 
     lines.push(ListItem::new(rule_line(width, app.theme.line)).style(bg));
 
-    // Urgency with a bar scaled to the hottest task in the list.
     {
         let max = inspector_max_urgency(app);
         let filled = ((urgency / max) * width as f32).round() as usize;
@@ -8274,7 +7751,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
 
     lines.push(ListItem::new(rule_line(width, app.theme.line)).style(bg));
 
-    // Compact attribute rows with labels aligned at column 8.
     let attr = |label: &str, value: String, value_color: Color| {
         ListItem::new(Line::from(vec![
             Span::styled(format!("{label:<8}"), Style::default().fg(app.theme.dim)),
@@ -8318,7 +7794,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
 
     lines.push(ListItem::new(rule_line(width, app.theme.line)).style(bg));
 
-    // Annotations are read-only in VIEW; editing lives in EDIT.
     let live_annotations: Vec<Annotation> = task.map(|t| t.annotations.clone()).unwrap_or_default();
     lines.push(
         ListItem::new(Line::from(vec![Span::styled(
@@ -8335,8 +7810,7 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
                 body = format!("{} · {date}", note.text);
             }
         }
-        // Long notes wrap instead of truncating so the full text stays
-        // readable; continuation lines indent to the note body.
+        // Long notes wrap (continuations indent to the note body), never truncate.
         let chunks = wrap_text(&body, width.saturating_sub(2).max(1));
         for (i, chunk) in chunks.iter().enumerate() {
             let indent = if i == 0 { "  " } else { "    " };
@@ -8350,8 +7824,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
         }
     }
 
-    // Relations close the panel behind a divider, with dim counted labels
-    // matching the ANNOTATIONS header instead of the old red/blue labels.
     let blocked_by = app.blocked_by(&p.task_id);
     let blocking = app.blocking(&p.task_id);
     let rel_ids: Vec<String> = blocked_by
@@ -8393,7 +7865,6 @@ fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
     f.render_widget(List::new(lines), content);
 }
 
-/// Dispatcher: VIEW is the read-only mockup body, EDIT is the property menu.
 fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &App) {
     if p.mode == PopupMode::View {
         render_inspector_view_body(f, area, p, app);
@@ -8402,7 +7873,7 @@ fn render_inspector_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &Ap
     }
 }
 
-/// Example text for empty typed fields in EDIT. Shared with the add box.
+/// Example text for empty typed fields, shared with the add box.
 fn edit_example(field: usize) -> &'static str {
     match field {
         F_DESC => "e.g. Call the client back",
@@ -8413,11 +7884,8 @@ fn edit_example(field: usize) -> &'static str {
     }
 }
 
-/// EDIT property menu: one row per editable field plus an annotations row
-/// that opens the note list. `j/k` highlights, `Enter` edits the highlighted
-/// value (or opens notes), `Enter` again saves, `Esc` backs out. The
-/// read-only id/status/urgency/start block and dependency relations stay out
-/// of this menu.
+/// EDIT property menu: one row per editable field + annotations row. `Enter`
+/// edits (or opens notes), `Enter` again saves, `Esc` backs out.
 fn render_inspector_edit_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &App) {
     const LABEL_W: usize = 13;
     let inner = Rect::new(
@@ -8502,7 +7970,6 @@ fn render_inspector_edit_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
                 place_cursor(f, inner, LABEL_W + caret, inner.y as usize + row);
             }
 
-            // Contextual suggestions sit under the value column.
             let sugs = popup_suggestions(app, p);
             let visible_n = CTX_SUGGEST_CAP;
             let selected = p.suggest_idx;
@@ -8556,8 +8023,7 @@ fn render_inspector_edit_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
         }
     }
 
-    // Annotations row: the only non-scalar editable item. Enter opens the
-    // note list; the count keeps the row meaningful while collapsed.
+    // Annotations row: the only non-scalar item; `Enter` opens the note list.
     let live_annotations: Vec<Annotation> = task.map(|t| t.annotations.clone()).unwrap_or_default();
     let notes_selected = p.field == F_ANNOTATIONS;
     let notes_label = field_label(F_ANNOTATIONS);
@@ -8611,8 +8077,7 @@ fn render_inspector_edit_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app
                     body = format!("{} · {date}", note.text);
                 }
             }
-            // Wrap long notes so the full text stays readable; the marker
-            // stays on the first line and continuations indent underneath.
+            // Long notes wrap; the marker stays on the first line.
             let note_bg = if selected {
                 app.theme.tint
             } else {
@@ -8793,9 +8258,8 @@ mod smoke {
         (lines, cursor)
     }
 
-    /// App with an isolated backend: unique temp `TASKDATA` so parallel
-    /// tests never touch live data. `uses_backend()` is true here, so
-    /// every write goes through the real `task` binary.
+    /// App with an isolated backend (unique temp `TASKDATA`): writes go through
+    /// the real `task` binary and never touch live data.
     fn backend_app() -> App {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -8819,12 +8283,8 @@ mod smoke {
         let mut app = App::new();
         app.taskdata_dir = Some(dir);
         app.taskrc_path = Some(rc);
-        // Pin the tick period so backend tests stay deterministic even when
-        // `SIAP_SYNC_INTERVAL` is set in the environment.
         app.sync_interval = Some(SYNC_TICK_INTERVAL);
-        // Auto-sync would hit the real `task sync` (unconfigured → failure).
-        // Stub it to success so existing round-trip tests stay deterministic;
-        // dedicated auto-sync tests override the stub per case.
+        // Stub auto-sync to success so round-trip tests stay deterministic.
         app.sync_stub = Some(Ok(String::new()));
         app.bootstrap_backend();
         app
