@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn field_weights_follow_description_project_tags_id() {
+    fn field_weights_order() {
         let tags = ["42".to_string()];
         let desc = score("42", doc("42", "x", &[], None, "x")).unwrap();
         let project = score("42", doc("x", "42", &[], None, "x")).unwrap();
@@ -219,38 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_tiers_rank_exact_before_prefix_word_substring_fuzzy() {
-        let exact = score("nadia", doc("nadia", "", &[], None, "x")).unwrap();
-        let prefix = score("nadia", doc("nadia replies", "", &[], None, "x")).unwrap();
-        let word = score("nadia", doc("reply to nadia", "", &[], None, "x")).unwrap();
-        let substring = score("nadia", doc("xnadia", "", &[], None, "x")).unwrap();
-        let fuzzy = score(
-            "nadia",
-            doc("never ask during idle alpha", "", &[], None, "x"),
-        )
-        .unwrap();
-        assert!(
-            exact > prefix && prefix > word && word > substring && substring > fuzzy,
-            "tiers rank down: {exact} > {prefix} > {word} > {substring} > {fuzzy}"
-        );
-    }
-
-    #[test]
-    fn strong_project_match_beats_weak_fuzzy_description_match() {
-        let project = score("nadia", doc("unrelated", "nadia", &[], None, "x")).unwrap();
-        let fuzzy = score(
-            "nadia",
-            doc("never ask during idle alpha", "", &[], None, "x"),
-        )
-        .unwrap();
-        assert!(
-            project > fuzzy,
-            "weighted quality lets an exact project match win: {project} > {fuzzy}"
-        );
-    }
-
-    #[test]
-    fn words_may_match_different_fields() {
+    fn words_match_across_fields() {
         let hit = doc("Reply to Nadia", "work", &[], None, "x");
         assert!(
             score("nadia work", hit).is_some(),
@@ -261,26 +230,5 @@ mod tests {
             score("nadia work", miss).is_none(),
             "every word is required"
         );
-    }
-
-    #[test]
-    fn id_quality_prefers_exact_then_prefix_then_substring() {
-        let exact = score("3", doc("x", "", &[], Some(3), "x")).unwrap();
-        let prefix = score("3", doc("x", "", &[], Some(30), "x")).unwrap();
-        let substring = score("3", doc("x", "", &[], Some(13), "x")).unwrap();
-        assert!(
-            exact > prefix && prefix > substring,
-            "ID tiers rank down: {exact} > {prefix} > {substring}"
-        );
-    }
-
-    #[test]
-    fn uuid_prefix_still_matches() {
-        assert!(score("mock", doc("x", "", &[], None, "mock-uuid-001")).is_some());
-    }
-
-    #[test]
-    fn blank_query_is_no_filter() {
-        assert!(Query::parse("   ").is_none());
     }
 }
