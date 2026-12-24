@@ -280,7 +280,7 @@ not a row grid -- carry the structure.
   `TestBackend` smoke tests.
 - `crossterm` — raw mode, alternate screen, and key events.
 - `chrono` — local-day due labels and relative `start` ages.
-- `serde_json` — parse `task export` JSON in mapping and backend tests.
+- `serde_json` — parse `task export` JSON in the live tests.
 - `nucleo-matcher` — fuzzy scoring passed to `search`.
 - `search` (`src/search.rs`) — field-weighted Search ranking
   (`search::Query::parse` / `Query::score`; `search_doc` builds its `Doc`).
@@ -392,18 +392,13 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   Toggling a collapsed section clamps the cursor so scrolling resumes.
   The offset lives in `App::list_offset` (`Cell<usize>`) so scrolling stays
   smooth between frames while the header remains still.
-- `smoke` tests render with `TestBackend` and cover the sidebar layout with
-  pinned header stats, sidebar views with no wrap, per-section empty-row
-  filters with their active-row exemption, Search pill/origin/return,
-  Search relevance-before-urgency ranking and cross-field words,
-  Search jump-to-home-view with cursor seating and no inspector, scrolling with a fixed header,
-  scrollbar top/bottom seating and viewport-paced movement,
-  single-line table content and truncation, priority-marker colors, start
-  positions, section headers/collapse, completed tail, outlined quick-add
-  caret positions, read-only VIEW vs. the EDIT property menu, per-property
-  save/discard, examples/suggestions, the annotation notes sub-mode,
-  dependency relations, footer modes, always-focused Search typing, and the
-  existing backend round trips.
+- `smoke` tests cover the load-bearing mechanics against the real `task`
+  binary in temp `TASKDATA` dirs: start/stop/done with cursor held by uuid,
+  quick-add persistence, popup edit save, section-move persistence, depends
+  blocking, recurrence clearing, Inbox/project view isolation, failed-sync
+  keep-local behaviour, the capped completed tail, and backend undo — plus
+  pure section-registry ordering and add-box caret placement. The suite is
+  capped at 15 tests (hard limit 20 — see `CLAUDE.md`).
 
 ## Example
 
@@ -411,5 +406,5 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
 cargo run               # the UI (live taskwarrior reads; `r` refreshes)
 cargo run -- --help     # keys
 cargo run -- --version  # app version (`<name> <version>` from `Cargo.toml`)
-cargo test              # mapping + backend + headless render checks
+cargo test              # 15 tests: live-backend mechanics + search/theme units (see CLAUDE.md)
 ```

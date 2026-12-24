@@ -140,10 +140,11 @@ let pending = backend::export_pending()?;
 let out = backend::run_write(&["12", "modify", "project:work"])?;
 ```
 
-Unit tests use temp `TASKDATA` fixtures and fixture JSON strings, never
-live data:
+Unit tests run against the real `task` binary in temp `TASKDATA` dirs under
+`src/main.rs` (`smoke`), never live data. The suite is capped at 15 tests
+(hard limit 20 — see `CLAUDE.md`):
 
 ```sh
-cargo test backend     # skeleton + fixture isolation
-cargo test smoke       # headless render against mocks
+cargo test smoke     # main.rs mechanics against the real task binary (12 tests)
+cargo test search:: # search scoring units
 ```

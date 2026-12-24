@@ -110,8 +110,8 @@ pub fn write_display_prefs(path: &Path, prefs: &DisplayPrefs) -> std::io::Result
   `load` does the same from the live environment.
 - `ensure_example_template` creates `<base>/themes/` and writes
   `example.toml` only when it does not exist; existing files are untouched.
-- `EXAMPLE_THEME_TOML` is the installed reference template below; a unit test
-  asserts it parses to `Theme::tokyo_night()` so docs never drift.
+- `EXAMPLE_THEME_TOML` is the installed reference template below; it parses
+  to `Theme::tokyo_night()`.
 - `DisplayPrefs` holds the three flat `siap.toml` display keys
   (`hide_empty_projects`, `hide_empty_tags`, `hide_completed`; defaults
   `false`, `false`, `true`). `read_display_prefs` tolerates missing files
