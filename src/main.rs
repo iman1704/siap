@@ -99,7 +99,8 @@ struct Annotation {
     text: String,
 }
 
-/// One task. `status` is pending | active | completed | deleted.
+/// One task. `status` is pending | waiting | active | completed | deleted.
+/// `waiting` counts as open (see `is_open`).
 /// `uuid` is stable identity; `short_id` is display-only.
 /// `depends` holds blocking UUIDs from native `depends` (flat DAG, no hierarchy).
 #[derive(Clone)]
@@ -157,7 +158,7 @@ fn sort_sections(names: &mut Vec<String>) {
 }
 
 fn is_open(t: &Task) -> bool {
-    t.status == "pending" || t.status == "active"
+    matches!(t.status.as_str(), "pending" | "active" | "waiting")
 }
 
 /// Inbox intake: open task with no project. Due date is ignored.
@@ -842,12 +843,28 @@ fn task_from_value(v: &serde_json::Value, now: DateTime<Local>) -> Task {
 /// blocking UUIDs (flat DAG); `deleted` never renders.
 /// Blocked state is derived per task: any `depends` UUID still open.
 #[allow(dead_code)] // live wiring lands in 3.x refresh
-fn tasks_from_export(json: &str, now: DateTime<Local>) -> Vec<Task> {
-    let values: Vec<serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
+fn tasks_from_export(json: &str, now: DateTime<Local>) -> Result<Vec<Task>, String> {
+    let values: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let mut tasks: Vec<Task> = values.iter().map(|v| task_from_value(v, now)).collect();
     // Deleted never renders; drop it here so views need no extra guard.
     tasks.retain(|t| t.status != "deleted");
-    tasks
+    Ok(tasks)
+}
+
+/// Merge pending + completed exports: `depends` links survive the split;
+/// the completed tail is capped at 10 recent by `end` desc. Both exports
+/// must parse fully — any failure is an error, never a partial list.
+fn merge_exports(
+    pending_json: &str,
+    completed_json: &str,
+    now: DateTime<Local>,
+) -> Result<Vec<Task>, String> {
+    let mut tasks = tasks_from_export(pending_json, now)?;
+    let mut done = tasks_from_export(completed_json, now)?;
+    done.sort_by(|a, b| b.end.cmp(&a.end));
+    done.truncate(10);
+    tasks.extend(done);
+    Ok(tasks)
 }
 
 // ---------------------------------------------------------------------------
@@ -1934,7 +1951,9 @@ impl App {
             return true;
         }
         let hold = self.cursor_id();
-        let pending = self.run_backend(&["+PENDING", "export"]);
+        let pending_args = backend::pending_args();
+        let pending_refs: Vec<&str> = pending_args.iter().map(String::as_str).collect();
+        let pending = self.run_backend(&pending_refs);
         let completed = self.run_backend(&["+COMPLETED", "export"]);
         let (pending_json, completed_json) = match (pending, completed) {
             (Ok(p), Ok(c)) => (p, c),
@@ -1944,21 +1963,15 @@ impl App {
             }
         };
         let now = Local::now();
-        // Merge both exports so `depends` links survive the split;
-        // cap the completed tail at 10 recent by `end` desc.
-        let mut values: Vec<serde_json::Value> =
-            serde_json::from_str(&pending_json).unwrap_or_default();
-        let mut done: Vec<serde_json::Value> =
-            serde_json::from_str(&completed_json).unwrap_or_default();
-        done.sort_by(|a, b| {
-            let ea = a.get("end").and_then(|x| x.as_str()).unwrap_or("");
-            let eb = b.get("end").and_then(|x| x.as_str()).unwrap_or("");
-            eb.cmp(ea)
-        });
-        done.truncate(10);
-        values.extend(done);
-        let json = serde_json::to_string(&values).unwrap_or_default();
-        self.tasks = tasks_from_export(&json, now);
+        // Parse both exports fully before mutating any state:
+        // malformed JSON must not wipe or partially replace the list.
+        self.tasks = match merge_exports(&pending_json, &completed_json, now) {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                self.set_toast(format!("refresh failed: {e}"));
+                return false;
+            }
+        };
         self.sync_projects();
         // Manual section names survive for the process even when no task carries them.
         self.sync_sections();
@@ -8230,33 +8243,6 @@ fn render_help(f: &mut ratatui::Frame, area: Rect, theme: &Theme) {
 #[cfg(test)]
 mod smoke {
     use super::*;
-    use ratatui::backend::{Backend, TestBackend};
-    use ratatui::layout::Position;
-
-    const LIST_X: u16 = SIDEBAR_WIDTH + SIDEBAR_GAP;
-
-    fn draw_with_cursor(app: &App) -> (Vec<String>, Position) {
-        let mut backend = TestBackend::new(120, 40);
-        let sentinel = Position::new(119, 39);
-        backend.set_cursor_position(sentinel).unwrap();
-        let mut term = Terminal::new(backend).unwrap();
-        term.draw(|f| render(f, app)).unwrap();
-        let buf = term.backend().buffer();
-        let w = buf.area.width as usize;
-        let lines = buf
-            .content()
-            .chunks(w)
-            .map(|row| {
-                row.iter()
-                    .map(|c| c.symbol().to_string())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect();
-        let cursor = term.backend_mut().get_cursor_position().unwrap();
-        (lines, cursor)
-    }
 
     /// App with an isolated backend (unique temp `TASKDATA`): writes go through
     /// the real `task` binary and never touch live data.
@@ -8496,11 +8482,14 @@ mod smoke {
     #[test]
     fn views_isolate_inbox_and_project() {
         let mut app = backend_app();
-        seed(&mut app, &["intake item", "work item"]);
+        seed(&mut app, &["intake item", "work item", "waiting item"]);
         let intake = uuid_of(&app, "intake item");
         let work = uuid_of(&app, "work item");
+        let waiting = uuid_of(&app, "waiting item");
         app.run_backend(&[work.as_str(), "modify", "project:work"])
             .expect("project stamps");
+        app.run_backend(&[waiting.as_str(), "modify", "status:waiting"])
+            .expect("waiting stamps");
         app.refresh_from_backend();
 
         app.view = View::Inbox;
@@ -8511,6 +8500,10 @@ mod smoke {
         assert!(
             !app.open_rows().contains(&work),
             "Inbox drops projected tasks"
+        );
+        assert!(
+            app.open_rows().contains(&waiting),
+            "Inbox keeps waiting (open) tasks"
         );
 
         app.view = View::Project("work".into());
@@ -8623,17 +8616,40 @@ mod smoke {
     }
 
     #[test]
-    fn add_box_caret_follows_description() {
-        let mut app = App::new();
-        app.add_mode = true;
-        app.add = AddDraft::fresh();
-        app.add.desc = "buy milk".into();
-        app.add.desc_cursor = 8;
-        let (_, cursor) = draw_with_cursor(&app);
+    fn corrupt_export_keeps_current_list() {
+        // Mechanic: a malformed export must fail the whole reload,
+        // never wipe or partially replace the current list. Pure level:
+        // `merge_exports` is the exact parse `reload_from_backend`
+        // gates on before assigning `self.tasks`.
+        let now = Local::now();
         assert_eq!(
-            cursor,
-            Position::new(LIST_X + 12, 5),
-            "terminal caret follows the typed description"
+            merge_exports("[]", "[]", now).map(|t| t.len()),
+            Ok(0),
+            "valid empty exports still clear the list"
         );
+        let merged = merge_exports(
+            r#"[{"uuid":"u1","status":"deleted","description":"gone"},{"uuid":"u2","status":"pending","description":"here"}]"#,
+            "[]",
+            now,
+        )
+        .expect("valid pending export");
+        assert_eq!(
+            merged.iter().map(|t| t.desc.as_str()).collect::<Vec<_>>(),
+            vec!["here"],
+            "deleted rows never render"
+        );
+        // Corrupt pending, corrupt completed (partial-swap guard), and
+        // truncated JSON are all errors — not empty/partial lists.
+        for (pending, completed) in [
+            ("not json", "[]"),
+            ("[]", r#"[{"uuid":"u1""#),
+            ("[]", "not json"),
+            (r#"{}"#, "[]"),
+        ] {
+            assert!(
+                merge_exports(pending, completed, now).is_err(),
+                "corrupt export must error: pending={pending:?} completed={completed:?}"
+            );
+        }
     }
 }

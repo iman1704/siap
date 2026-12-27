@@ -11,7 +11,8 @@ state. Respects `TASKDATA`/`TASKRC` so tests never touch live data.
 
 ## What it handles
 
-- Export fetching: `+PENDING` for open rows, `+COMPLETED` for the tail.
+- Export fetching: `status.any:pending,active,waiting` for open rows
+  (`+PENDING` alone misses waiting tasks), `+COMPLETED` for the tail.
 - Sync helper: `sync_args()` builds the single `task sync` arg list used
   by the background auto-sync worker; `src/main` runs it through the
   env-aware write runner on a worker thread so `TASKDATA`/`TASKRC`
@@ -47,8 +48,9 @@ state. Respects `TASKDATA`/`TASKRC` so tests never touch live data.
 - No field mapping (due labels, priority defaults, section fallback).
   That lives in the read path built in `2.x`.
 - No refresh policy, cursor hold, or toast UI. That lives in `src/main`.
-- No `until`/`wait`/`mask` handling; recurrence templates (`status:recurring`)
-  stay hidden since only `+PENDING`/`+COMPLETED` are exported.
+- No `until`/`mask` handling and no `wait`-date editing; waiting tasks
+  surface as ordinary open rows. Recurrence templates (`status:recurring`)
+  stay hidden since only open-status/`+COMPLETED` tasks are exported.
 
 ## Dependencies
 

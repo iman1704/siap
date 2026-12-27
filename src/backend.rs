@@ -64,7 +64,7 @@ pub fn run_write(args: &[&str]) -> Result<String, String> {
 }
 
 pub fn pending_args() -> Vec<String> {
-    vec!["+PENDING".into(), "export".into()]
+    vec!["status.any:pending,active,waiting".into(), "export".into()]
 }
 
 pub fn completed_args() -> Vec<String> {
@@ -75,7 +75,8 @@ pub fn sync_args() -> Vec<String> {
     vec!["sync".into()]
 }
 
-/// Export open tasks (`+PENDING`) as JSON. `deleted` is never fetched.
+/// Export open tasks as JSON. `+PENDING` alone would miss `waiting`
+/// tasks, so the filter names every open status. `deleted` never fetched.
 pub fn export_pending() -> Result<String, String> {
     let args = pending_args();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();

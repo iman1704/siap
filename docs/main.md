@@ -230,7 +230,9 @@ not a row grid -- carry the structure.
   `y/n` confirm, `space` toggle selection, `v` VISUAL range with bulk
   `D/m/d`, `u`/`Ctrl+z` single-level undo, `e` edit directly, `m` section cycle (including no section), `A`/`R`/`X`
   section prompts, `r` manual refresh, `/` Search, `?` grouped help (`/` then `q` quit; its Sections group lists `A`/`R`/`X`, mirrored by `--help`), `q` quit (only quits, never closes other surfaces).
-- Backend reads/writes cover: `task +PENDING export` and
+- Backend reads/writes cover: the open-status export
+  (`backend::pending_args`, naming pending/active/waiting since
+  `+PENDING` alone misses waiting tasks) and
   `task +COMPLETED export`, section-UDA bootstrap with
   `rc.confirmation=off`, quick-add through `task add`, inspector saves through
   `task <uuid> modify`, `start`/`stop`/`done`/`modify status:pending`/`undo`/
@@ -317,7 +319,8 @@ fn popup_key(app: &mut App, code: KeyCode, mods: KeyModifiers);
 fn add_key(app: &mut App, code: KeyCode, mods: KeyModifiers);
 fn search_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool;
 fn route_key(app: &mut App, code: KeyCode) -> bool;
-fn tasks_from_export(json: &str, now: DateTime<Local>) -> Vec<Task>;
+fn tasks_from_export(json: &str, now: DateTime<Local>) -> Result<Vec<Task>, String>;
+fn merge_exports(pending_json: &str, completed_json: &str, now: DateTime<Local>) -> Result<Vec<Task>, String>;
 fn format_due_label(raw: Option<&str>, now: DateTime<Local>) -> String;
 fn search_doc(t: &Task) -> search::Doc<'_>;
 ```
@@ -353,9 +356,11 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   its filter and keeps focus) own the sidebar cursor, and
   `cycle_active`/`clamp_active_idx` own the ACTIVE selection.
   `open_edit_directly` jumps from the list straight into EDIT.
-- `reload_from_backend` runs the two exports and holds the cursor by `uuid`;
-  `refresh_from_backend` wraps it for launch/manual refresh and records the
-  header state. `commit_refresh` / `refresh_after_failed_write` reload after
+- `reload_from_backend` runs the two exports (`merge_exports` parses both
+  fully — malformed/truncated JSON returns `refresh failed: …`, `false`, and
+  leaves tasks/cursor/sections untouched; valid `[]` still clears) and holds
+  the cursor by `uuid`; `refresh_from_backend` wraps it for launch/manual
+  refresh and records the header state. `commit_refresh` / `refresh_after_failed_write` reload after
   a write, and `request_sync` / `poll_sync` / `apply_sync_result` own the
   background `task sync` (test builds run it synchronously through
   `run_sync` so stubbed outcomes stay deterministic).
