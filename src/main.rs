@@ -10,12 +10,14 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, stdout};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
 use crossterm::{
+    cursor::Show,
     event::{self, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -4338,14 +4340,38 @@ impl App {
 // terminal boilerplate
 // ---------------------------------------------------------------------------
 
+/// True between `enter_tui` and `leave_tui`; the panic hook restores the
+/// terminal only while this is set, so normal exit never double-restores.
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Best-effort terminal restore; errors are ignored on the panic path.
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+}
+
+/// Install a panic hook that restores the terminal before the default
+/// handler prints, so a panic never leaves raw mode / alternate screen.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if TUI_ACTIVE.load(AtomicOrdering::SeqCst) {
+            restore_terminal();
+        }
+        default_hook(info);
+    }));
+}
+
 fn enter_tui() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
     let mut out = stdout();
     execute!(out, EnterAlternateScreen)?;
+    TUI_ACTIVE.store(true, AtomicOrdering::SeqCst);
     Terminal::new(CrosstermBackend::new(out)).map_err(io::Error::other)
 }
 
 fn leave_tui(mut term: Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+    TUI_ACTIVE.store(false, AtomicOrdering::SeqCst);
     disable_raw_mode()?;
     execute!(term.backend_mut(), LeaveAlternateScreen)?;
     term.show_cursor()?;
@@ -4450,6 +4476,7 @@ fn run() -> io::Result<()> {
     // current list with the cursor held by `uuid`.
     app.bootstrap_backend();
     app.refresh_from_backend();
+    install_panic_hook();
     let mut term = enter_tui()?;
     loop {
         app.poll_sync();
@@ -7544,12 +7571,21 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
                 current.clear();
                 current_w = 0;
             }
-            let mut rest = word;
-            while !rest.is_empty() {
-                let take = width.min(rest.chars().count());
-                let chunk: String = rest.chars().take(take).collect();
+            // Chunk by chars, never by byte index: a char count is not a
+            // byte offset for multibyte text, so `&word[take..]` panics
+            // mid-character. `width >= 1` guarantees progress.
+            let mut chunk = String::new();
+            let mut chunk_w = 0;
+            for ch in word.chars() {
+                if chunk_w >= width {
+                    lines.push(std::mem::take(&mut chunk));
+                    chunk_w = 0;
+                }
+                chunk.push(ch);
+                chunk_w += 1;
+            }
+            if !chunk.is_empty() {
                 lines.push(chunk);
-                rest = &rest[take..];
             }
             continue;
         }
@@ -8651,5 +8687,48 @@ mod smoke {
                 "corrupt export must error: pending={pending:?} completed={completed:?}"
             );
         }
+    }
+
+    #[test]
+    fn wrap_text_breaks_long_multibyte_words() {
+        // Mechanic: wrap_text chunks long words by char, never by a byte
+        // index derived from a char count (which panics on multibyte text).
+        // `é` is 2 bytes, `—` is 3 bytes, the combining acute is 2 bytes.
+        let word: String = "é".repeat(7);
+        assert_eq!(
+            wrap_text(&word, 3),
+            vec!["ééé".to_string(), "ééé".to_string(), "é".to_string()],
+            "long multibyte word breaks hard at char boundaries"
+        );
+        assert_eq!(
+            wrap_text("a—b—c—d", 2),
+            vec![
+                "a—".to_string(),
+                "b—".to_string(),
+                "c—".to_string(),
+                "d".to_string()
+            ],
+            "3-byte chars chunk without splitting a character"
+        );
+        assert_eq!(
+            wrap_text("e\u{301}e\u{301}e\u{301}", 2),
+            vec![
+                "e\u{301}".to_string(),
+                "e\u{301}".to_string(),
+                "e\u{301}".to_string()
+            ],
+            "combining sequences never panic"
+        );
+        assert_eq!(
+            wrap_text("short ééé words", 5),
+            vec!["short".to_string(), "ééé".to_string(), "words".to_string()],
+            "ASCII + multibyte words keep normal word wrapping"
+        );
+        assert_eq!(wrap_text("éé", 1), vec!["é".to_string(), "é".to_string()]);
+        assert_eq!(
+            wrap_text("éé", 0),
+            vec!["é".to_string(), "é".to_string()],
+            "width 0 clamps to 1 and still progresses"
+        );
     }
 }

@@ -291,7 +291,14 @@ not a row grid -- carry the structure.
 - `theme` (`src/theme.rs`) — palette loading/selection (`themes/<name>.toml`,
   `SIAP_THEME` → `siap.toml` → built-in, `(Theme, Option<warning>)` fallback)
   and per-launch seeding of `themes/example.toml`.
-- `std::io`, `std::time` — terminal setup, event loop, toast expiry.
+- `std::io`, `std::time` — terminal setup, event loop, toast expiry. A panic
+  hook (`install_panic_hook`, installed in `run` around `enter_tui`) restores
+  the terminal (raw mode off, alternate screen left, cursor shown) before the
+  default handler runs; an atomic `TUI_ACTIVE` flag set by `enter_tui` /
+  cleared by `leave_tui` keeps normal exit from double-restoring.
+- `wrap_text` — Unicode-safe inspector word wrap: long words chunk by
+  `char`, never by a byte index derived from a char count, so multibyte and
+  combining characters cannot panic mid-character; width clamps to ≥1.
 - `std::collections` — `HashSet` for multi-select, `HashMap` for project
   colors.
 - `std::cell` — the persisted task-list scroll offset.
@@ -402,8 +409,9 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   quick-add persistence, popup edit save, section-move persistence, depends
   blocking, recurrence clearing, Inbox/project view isolation, failed-sync
   keep-local behaviour, the capped completed tail, and backend undo — plus
-  pure section-registry ordering and add-box caret placement. The suite is
-  capped at 15 tests (hard limit 20 — see `CLAUDE.md`).
+  pure section-registry ordering, add-box caret placement, and multibyte
+  `wrap_text` chunking. The suite is capped at 16 tests (hard limit 20 —
+  see `CLAUDE.md`).
 
 ## Example
 
@@ -411,5 +419,5 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
 cargo run               # the UI (live taskwarrior reads; `r` refreshes)
 cargo run -- --help     # keys
 cargo run -- --version  # app version (`<name> <version>` from `Cargo.toml`)
-cargo test              # 15 tests: live-backend mechanics + search/theme units (see CLAUDE.md)
+cargo test              # 16 tests: live-backend mechanics + search/theme units (see CLAUDE.md)
 ```
