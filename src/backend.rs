@@ -2,8 +2,17 @@
 //! Overview: `docs/backend.md`. Commands inherit the environment, so
 //! `TASKDATA`/`TASKRC` overrides keep tests off live data.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long a background `task sync` may run before it is killed. A hung
+/// sync server must not block, strand the UI's sync slot, or leak the child.
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Poll cadence while waiting on a timed subprocess (worker thread only).
+const TIMEOUT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Resolve the task data directory without touching the environment.
 ///
@@ -61,6 +70,101 @@ pub fn run_write_with_env(
 
 pub fn run_write(args: &[&str]) -> Result<String, String> {
     run_write_with_env(args, None, None)
+}
+
+/// Like [`run_write_with_env`], but kills and reaps the child after
+/// `timeout` instead of waiting forever. Intended for `task sync`, whose
+/// server can hang; the timeout error names the operation so toasts read
+/// `sync timed out after 30s`.
+pub fn run_write_with_env_timeout(
+    args: &[&str],
+    taskdata: Option<&Path>,
+    taskrc: Option<&Path>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = task_command(args);
+    if let Some(dir) = taskdata {
+        cmd.env("TASKDATA", dir);
+    }
+    if let Some(rc) = taskrc {
+        cmd.env("TASKRC", rc);
+    }
+    let label = args.first().copied().unwrap_or("task");
+    let failure_prefix = format!("task {}", args.join(" "));
+    run_timed_command(cmd, label, &failure_prefix, timeout)
+}
+
+/// Run `cmd` (stdout/stderr piped, stdin null), polling `try_wait` until
+/// `timeout`: on expiry the child is killed and waited on, so it is never
+/// leaked or left a zombie. Pipes drain on helper threads so a chatty or
+/// hung child cannot block on a full pipe buffer.
+fn run_timed_command(
+    mut cmd: Command,
+    label: &str,
+    failure_prefix: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Drain both pipes on helper threads: a chatty child could otherwise
+    // block on a full pipe buffer and be mistaken for a hang. Piping via
+    // `wait_with_output` is impossible while polling `try_wait`, so read
+    // what was buffered before the kill/exit; sync output here is tiny,
+    // and the exit-branch below simply collects the remaining output.
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = &mut stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        let _ = out_tx.send(buf);
+    });
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = &mut stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        let _ = err_tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // Reap the child: kill, then wait, so no zombie or
+                    // leaked process outlives the timeout.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{label} timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(TIMEOUT_POLL_INTERVAL);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let stdout = out_rx
+        .recv()
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+    let stderr = err_rx
+        .recv()
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+    if status.success() {
+        Ok(stdout)
+    } else if !stderr.trim().is_empty() {
+        Err(stderr.trim().to_string())
+    } else if !stdout.trim().is_empty() {
+        Err(stdout.trim().to_string())
+    } else {
+        Err(format!("{failure_prefix} failed: {status}"))
+    }
 }
 
 pub fn pending_args() -> Vec<String> {
@@ -337,4 +441,32 @@ pub fn build_depends_remove_args(task_uuid: &str, dep_uuid: &str) -> Vec<String>
         "modify".to_string(),
         format!("depends:-{dep_uuid}"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_command_kills_hung_child() {
+        // Mechanic: a child that overruns `timeout` is killed and reaped,
+        // returning promptly instead of blocking forever.
+        let start = Instant::now();
+        let result = run_timed_command(
+            {
+                let mut cmd = Command::new("sleep");
+                cmd.arg("30");
+                cmd
+            },
+            "sync",
+            "task sync",
+            Duration::from_millis(150),
+        );
+        assert_eq!(result, Err("sync timed out after 0s".to_string()));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout returns promptly, not after the child's 30s sleep: {:?}",
+            start.elapsed()
+        );
+    }
 }

@@ -2047,8 +2047,17 @@ impl App {
         std::thread::spawn(move || {
             let args = backend::sync_args();
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let result = backend::run_write_with_env(&refs, taskdata.as_deref(), taskrc.as_deref())
-                .map(|_| ());
+            // Bounded: a hung sync server must not strand `sync_rx`
+            // forever — the timeout arrives as the normal failure result,
+            // so `poll_sync` clears the slot, re-exports, marks the header
+            // failed, and drains any queued follow-up.
+            let result = backend::run_write_with_env_timeout(
+                &refs,
+                taskdata.as_deref(),
+                taskrc.as_deref(),
+                backend::SYNC_TIMEOUT,
+            )
+            .map(|_| ());
             let _ = tx.send(SyncMessage { result, ok_toast });
         });
         self.sync_rx = Some(rx);
@@ -2080,7 +2089,11 @@ impl App {
         }
     }
 
-    /// Collect a finished background sync and start any queued follow-up.
+    /// Collect a finished (or timed-out) background sync and start any
+    /// queued follow-up. A timeout surfaces here as an ordinary `Err`
+    /// result from `spawn_sync`'s bounded runner, so this one path clears
+    /// `sync_rx`, re-exports, marks the header failed, and runs the
+    /// queued `sync_pending` follow-up exactly like any sync failure.
     fn poll_sync(&mut self) {
         let received = match self.sync_rx.as_ref() {
             Some(rx) => rx.try_recv(),

@@ -247,7 +247,12 @@ not a row grid -- carry the structure.
   the UI never waits on the network. When the sync finishes the list
   re-exports again and the header records `SYNC HH:MM`; a failed sync still
   re-exports, keeps the local write, toasts `<ok> · sync failed: <err>`, and
-  marks the header `SYNC FAILED`. Syncs never overlap: a write during an
+  marks the header `SYNC FAILED`. Background sync is bounded by
+  `backend::SYNC_TIMEOUT` (30s): a hung sync server is killed and reaped on
+  the worker thread and arrives in `poll_sync` as an ordinary failure
+  (`sync timed out after 30s`), so `sync_rx` clears, the list re-exports,
+  the header marks failure, and any queued follow-up runs — the UI never
+  blocks on the network. Syncs never overlap: a write during an
   in-flight sync queues one follow-up. Failures toast and preserve list,
   selection, and cursor.
 
@@ -260,7 +265,8 @@ not a row grid -- carry the structure.
   `0` disables) with no key pending the loop queues `task sync`
   (`should_sync_tick` / `App::auto_sync_due` / `auto_sync_tick`), and the
   write path resets the timer. `task sync` itself runs on one background
-  thread at a time; a tick during an in-flight sync is skipped because that
+  thread at a time (bounded by `backend::SYNC_TIMEOUT`, 30s); a tick during
+  an in-flight sync is skipped because that
   sync already re-exports on completion.
 - No `status` editing; that field stays read-only.
 - Display prefs persist: `hide_empty_projects`, `hide_empty_tags`, and
@@ -287,7 +293,9 @@ not a row grid -- carry the structure.
 - `search` (`src/search.rs`) — field-weighted Search ranking
   (`search::Query::parse` / `Query::score`; `search_doc` builds its `Doc`).
 - `backend` (`src/backend.rs`) — `task` subprocess (`export_pending`,
-  `export_completed`, `sync_args` for auto-sync, `run_write` with stderr capture, `ensure_section_uda`).
+  `export_completed`, `sync_args` for auto-sync, timeout-bounded
+  `run_write_with_env_timeout` / `SYNC_TIMEOUT` for the background sync
+  worker, `run_write` with stderr capture, `ensure_section_uda`).
 - `theme` (`src/theme.rs`) — palette loading/selection (`themes/<name>.toml`,
   `SIAP_THEME` → `siap.toml` → built-in, `(Theme, Option<warning>)` fallback)
   and per-launch seeding of `themes/example.toml`.
@@ -369,8 +377,11 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   the cursor by `uuid`; `refresh_from_backend` wraps it for launch/manual
   refresh and records the header state. `commit_refresh` / `refresh_after_failed_write` reload after
   a write, and `request_sync` / `poll_sync` / `apply_sync_result` own the
-  background `task sync` (test builds run it synchronously through
-  `run_sync` so stubbed outcomes stay deterministic).
+  bounded background `task sync` (`spawn_sync` runs it through
+  `backend::run_write_with_env_timeout` with `SYNC_TIMEOUT`; a timeout is
+  an ordinary failure result, and `poll_sync`'s existing path clears the
+  slot and drains the queued follow-up; test builds run it synchronously
+  through `run_sync` so stubbed outcomes stay deterministic).
 - `popup_key` owns EDIT's three sub-states (property highlight, value
   editing, annotation notes/draft); VIEW keys never reach it because the
   event loop routes the list/sidebar instead. `add_key` owns the quick-add

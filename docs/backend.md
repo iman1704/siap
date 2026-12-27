@@ -15,8 +15,14 @@ state. Respects `TASKDATA`/`TASKRC` so tests never touch live data.
   (`+PENDING` alone misses waiting tasks), `+COMPLETED` for the tail.
 - Sync helper: `sync_args()` builds the single `task sync` arg list used
   by the background auto-sync worker; `src/main` runs it through the
-  env-aware write runner on a worker thread so `TASKDATA`/`TASKRC`
-  isolation, stderr capture, and failure taxonomy keep working.
+  env-aware, timeout-bounded runner on a worker thread so
+  `TASKDATA`/`TASKRC` isolation, stderr capture, and failure taxonomy
+  keep working, and a hung sync server cannot block forever.
+- Timed runner: `run_write_with_env_timeout` spawns the child, polls
+  `try_wait`, and on expiry kills and waits (reaps) it — never leaked or
+  left a zombie — returning `<label> timed out after Ns` (the sync label
+  gives `sync timed out after 30s` via `SYNC_TIMEOUT`). Stdout/stderr
+  drain on helper threads so a hung child cannot block on a full pipe.
 - Write runner with stderr capture for toasts, plus a per-command
   `TASKDATA`/`TASKRC` override so tests isolate without mutating env.
 - Quick-add, popup-save, and op arg builders (`task add` with an
@@ -56,6 +62,8 @@ state. Respects `TASKDATA`/`TASKRC` so tests never touch live data.
 
 - `std::process` — run the `task` subprocess and capture output.
 - `std::env`, `std::path` — `TASKDATA` override and data-dir fallback.
+- `std::time`, `std::sync::mpsc`, `std::thread` — timeout polling and
+  pipe draining for the bounded sync runner.
 - `serde_json` — parse export fixtures in unit tests only.
 
 ## Public API
@@ -66,6 +74,8 @@ pub fn resolve_data_dir(taskdata: Option<String>) -> PathBuf;
 pub fn is_recur_cleared(recur: &str) -> bool;
 pub fn run_write(args: &[&str]) -> Result<String, String>;
 pub fn run_write_with_env(args: &[&str], taskdata: Option<&Path>, taskrc: Option<&Path>) -> Result<String, String>;
+pub const SYNC_TIMEOUT: Duration;
+pub fn run_write_with_env_timeout(args: &[&str], taskdata: Option<&Path>, taskrc: Option<&Path>, timeout: Duration) -> Result<String, String>;
 pub fn build_add_args(desc: &str, project: &str, due: &str, prio: Option<char>, tags: &[String], depends: &[String], recur: &str, section: &str) -> Vec<String>;
 pub fn build_modify_args(uuid: &str, desc: &str, project: &str, due: &str, prio: char, old_tags: &[String], new_tags: &[String], section: &str, recur: &str) -> Vec<String>;
 pub fn build_start_args(uuid: &str) -> Vec<String>;
@@ -92,6 +102,10 @@ pub fn ensure_section_uda() -> Result<String, String>;
 - `resolve_data_dir` is the pure override check; `data_dir` reads `TASKDATA`.
 - `run_write` runs `task <args>`, returning `Ok(stdout)` or `Err(stderr)`;
   `run_write_with_env` pins per-command dirs for isolated tests.
+  `run_write_with_env_timeout` is the bounded variant for background
+  `task sync` (`SYNC_TIMEOUT` = 30s): on expiry it kills and reaps the
+  child and errs `<label> timed out after Ns`; within the bound it
+  shares the unbounded runner's success/stderr taxonomy.
 - `build_add_args` / `build_modify_args` are pure arg builders (add
   stamps `siapsection:` only when the draft carries a section; empty project/due clears on modify; tags diffed
   `+added`/`-removed`; add carries blocking links as one
@@ -126,8 +140,9 @@ pub fn ensure_section_uda() -> Result<String, String>;
 - `export_pending` / `export_completed` run the two JSON exports.
 - `sync_args` is the pure `["sync"]` arg list for `task sync`; callers run
   it through `run_write` / `run_write_with_env` (the UI worker uses the
-  env-aware runner) so sync shares the same isolation and failure taxonomy
-  (non-zero exit only) as writes.
+  timeout-bounded env-aware runner with `SYNC_TIMEOUT`) so sync shares
+  the same isolation and failure taxonomy as writes, plus a bounded
+  timeout when the server hangs.
 - `section_uda_args` is the pure `task config` arg list for registering
   `uda.siapsection.type` as string; the `src/main` bootstrap runs it through
   the env-aware write runner so tests stay isolated.
@@ -143,10 +158,13 @@ let out = backend::run_write(&["12", "modify", "project:work"])?;
 ```
 
 Unit tests run against the real `task` binary in temp `TASKDATA` dirs under
-`src/main.rs` (`smoke`), never live data. The suite is capped at 15 tests
+`src/main.rs` (`smoke`), never live data; the backend's one unit covers
+the timed runner against a stub `sleep` child with a 150ms timeout (no
+real `task sync`). The suite is capped at 15 tests
 (hard limit 20 — see `CLAUDE.md`):
 
 ```sh
 cargo test smoke     # main.rs mechanics against the real task binary (12 tests)
+cargo test backend:: # timed-runner timeout unit (stub sleep child)
 cargo test search:: # search scoring units
 ```
