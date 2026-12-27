@@ -35,6 +35,18 @@ not a row grid -- carry the structure.
   derived from current tasks, sorted A–Z and rebuilt on every refresh; stale
   projects leave and an active project that disappears falls back to All.
   The launch view is Inbox with the list focused.
+- Performance: `App` keeps a UUID -> task-index map (`task_index`) rebuilt
+  whenever tasks are reloaded or their set changes, so `App::task` and all
+  per-row lookups (blocked checks, table columns, sections, sidebar, relations)
+  are O(1). Derived view state is computed once into a `FrameSnapshot`
+  (open/completed/navigable rows, header totals, sidebar rows/counts, ACTIVE
+  ids) cached in `snapshot_cache` and keyed by the tasks revision, view,
+  search query, sections, collapsed set, projects, hide-empty flags, and
+  local date; every 120ms frame and every header/list/footer/sidebar panel
+  reuses that snapshot. Task mutations bump `tasks_rev` (or reindex after
+  add/remove/reload/undo) and invalidate it. Project-view section ranks and
+  lowercase section keys are precomputed once per candidate instead of inside
+  the sort comparator.
 - Sidebar: fixed 22-column rounded box starting with Inbox, Today, and All,
   a blank line then `PROJECTS` (A–Z with live counts), a blank line then
   `TAGS` (`#tag` with open-task counts, selectable like projects and
@@ -325,9 +337,10 @@ not a row grid -- carry the structure.
 - `wrap_text` — Unicode-safe inspector word wrap: long words chunk by
   `char`, never by a byte index derived from a char count, so multibyte and
   combining characters cannot panic mid-character; width clamps to ≥1.
-- `std::collections` — `HashSet` for multi-select, `HashMap` for project
-  colors.
-- `std::cell` — the persisted task-list scroll offset.
+- `std::collections` — `HashSet` for multi-select/collapsed sections,
+  `HashMap` for project colors and the UUID task index.
+- `std::cell` — persisted list/sidebar scroll offsets and the `RefCell`
+  snapshot cache; `std::rc::Rc` shares the cached `FrameSnapshot` per frame.
 - `std::sync::mpsc`, `std::thread` — the background `task sync` worker and
   result channel.
 
@@ -337,11 +350,11 @@ Binary crate, so there is no library API. The extension points are:
 
 ```rust
 fn render(f: &mut ratatui::Frame, app: &App);
-fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App);
-fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App);
-fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App);
+fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot);
+fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot);
+fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot);
 fn footer_key_spans(hint: &str, key_fg: Color, rest_fg: Color) -> Vec<Span<'static>>;
-fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App);
+fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot, compact: bool);
 fn render_not_enough_space(f: &mut ratatui::Frame, area: Rect, app: &App);
 fn render_inspector(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &App);
 fn render_inspector_view_body(f: &mut ratatui::Frame, area: Rect, p: &Popup, app: &App);
@@ -358,8 +371,10 @@ fn format_due_label(raw: Option<&str>, now: DateTime<Local>) -> String;
 fn search_doc(t: &Task) -> search::Doc<'_>;
 ```
 
-- `render` draws one frame: slim header, body, footer, then the help
-  overlay. Below `MIN_WIDTH` x `MIN_HEIGHT` (30x14) it draws the centered
+- `render` takes one cached `FrameSnapshot` from `App::snapshot()` and passes
+  it to the header/list/footer/sidebar so no panel recomputes rows or stats.
+  It draws one frame: slim header, body, footer, then the help overlay. Below
+  `MIN_WIDTH` x `MIN_HEIGHT` (30x14) it draws the centered
   `render_not_enough_space` error instead. With no popup the body is
   sidebar + list at 80+ columns, else only the focused pane; with a popup
   it is all three at `THREE_PANE_MIN_WIDTH` (112)+, else the sidebar when
@@ -381,9 +396,10 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   `App::inspector_open` stays true so the next view with tasks reopens it;
   `sidebar_rows` is the sidebar order
   (Inbox, Today, All, the PROJECTS header, visible projects A–Z, the TAGS
-  header, visible tags A–Z, never Search), with `keep_sidebar_view` applying
-  the persisted `hide_empty_projects` / `hide_empty_tags` filters and the
-  active view exempt; `focus_sidebar`, `move_sidebar` (live preview: the view
+  header, visible tags A–Z, never Search), built inside the snapshot with
+  one-pass `SidebarCounts` applying the persisted `hide_empty_projects` /
+  `hide_empty_tags` filters and the active view exempt;
+  `focus_sidebar`, `move_sidebar` (live preview: the view
   follows the cursor only on view rows, focus stays), and
   `activate_sidebar_idx` (a view returns focus to the list; a header toggles
   its filter and keeps focus) own the sidebar cursor, and
@@ -410,9 +426,14 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   caret moves, `Tab`/`Shift+Tab`/`↑`/`↓` navigation, `Enter` jump, `Esc`
   return); `route_key` owns the
   section prompt.
-- `search_doc` adapts `Task` to `search::Doc`; `open_rows`, `completed_rows`,
-  and `count_for` parse the query through `search::Query` and Search results
-  sort by score, then urgency descending and short ID.
+- `search_doc` adapts `Task` to `search::Doc`; the snapshot's open/completed
+  rows and `SidebarCounts` (computed by `compute_open_rows` /
+  `compute_completed_rows` / `SidebarCounts::compute`) use `search::Query`,
+  and Search results sort by score, then urgency descending and short ID.
+  Test helpers `open_rows` / `completed_rows` read the same snapshot.
+  `task()` indexes through `task_index`; `reindex_tasks()` rebuilds the map
+  after reload/add/remove/undo while `tasks_changed()` bumps `tasks_rev`
+  after in-place field edits, invalidating the snapshot cache.
 - `task_row` and `completed_row` build the single-line table rows
   (`ID TASK PROJECT DUE URG` via `table_columns`/`table_marker`/`pad_cell`);
   `due_short_text`/`format_due_short`/`legacy_due_short` own the shorthand due

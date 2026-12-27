@@ -65,28 +65,60 @@ impl Query {
     /// Relevance score; `None` when any word fails to match a field.
     /// Higher is better, and equal scores fall back to the caller's tiebreak.
     pub(crate) fn score(&self, doc: Doc<'_>, matcher: &mut Matcher) -> Option<u64> {
+        let prepared = PreparedDoc::new(doc);
         let mut total = 0u64;
         for word in &self.words {
-            total += u64::from(word.score(&doc, matcher)?);
+            total += u64::from(word.score(&prepared, matcher)?);
         }
         Some(total)
     }
 }
 
+/// Lowercased field copies shared by every query word in one `score` call.
+struct PreparedDoc<'a> {
+    raw: Doc<'a>,
+    desc: String,
+    project: String,
+    tags: Vec<String>,
+    short_id: Option<String>,
+    uuid: String,
+}
+
+impl<'a> PreparedDoc<'a> {
+    fn new(raw: Doc<'a>) -> Self {
+        PreparedDoc {
+            desc: raw.desc.to_lowercase(),
+            project: raw.project.to_lowercase(),
+            tags: raw.tags.iter().map(|tag| tag.to_lowercase()).collect(),
+            short_id: raw.short_id.map(|id| id.to_string()),
+            uuid: raw.uuid.to_lowercase(),
+            raw,
+        }
+    }
+}
+
 impl Word {
-    fn score(&self, doc: &Doc<'_>, matcher: &mut Matcher) -> Option<u32> {
+    fn score(&self, doc: &PreparedDoc<'_>, matcher: &mut Matcher) -> Option<u32> {
         let mut best = 0;
 
-        if let Some(q) = text_quality(doc.desc, &self.text, &self.pattern, matcher) {
+        if let Some(q) = text_quality(doc.raw.desc, &doc.desc, &self.text, &self.pattern, matcher) {
             best = best.max(W_DESC * q);
         }
-        if let Some(q) = text_quality(doc.project, &self.text, &self.pattern, matcher) {
+        if let Some(q) = text_quality(
+            doc.raw.project,
+            &doc.project,
+            &self.text,
+            &self.pattern,
+            matcher,
+        ) {
             best = best.max(W_PROJECT * q);
         }
         let tag_q = doc
+            .raw
             .tags
             .iter()
-            .filter_map(|tag| text_quality(tag, &self.text, &self.pattern, matcher))
+            .zip(&doc.tags)
+            .filter_map(|(tag, lower)| text_quality(tag, lower, &self.text, &self.pattern, matcher))
             .max();
         if let Some(q) = tag_q {
             best = best.max(W_TAGS * q);
@@ -101,15 +133,20 @@ impl Word {
 
 /// Quality of `word` inside a text field: exact, prefix, word-start,
 /// substring, then fuzzy fallback.
-fn text_quality(hay: &str, word: &str, pattern: &Pattern, matcher: &mut Matcher) -> Option<u32> {
-    let lower = hay.to_lowercase();
+fn text_quality(
+    raw: &str,
+    lower: &str,
+    word: &str,
+    pattern: &Pattern,
+    matcher: &mut Matcher,
+) -> Option<u32> {
     if lower == word {
         return Some(Q_EXACT);
     }
     if lower.starts_with(word) {
         return Some(Q_PREFIX);
     }
-    if contains_word_start(&lower, word) {
+    if contains_word_start(lower, word) {
         return Some(Q_WORD);
     }
     if lower.contains(word) {
@@ -118,7 +155,7 @@ fn text_quality(hay: &str, word: &str, pattern: &Pattern, matcher: &mut Matcher)
 
     let mut buf = Vec::new();
     pattern
-        .score(Utf32Str::new(hay, &mut buf), matcher)
+        .score(Utf32Str::new(raw, &mut buf), matcher)
         .map(|score| Q_FUZZY + score.min(u32::from(u16::MAX)))
 }
 
@@ -134,11 +171,10 @@ fn contains_word_start(hay: &str, word: &str) -> bool {
 }
 
 /// ID quality: short-ID exact/prefix/substring plus a UUID exact/prefix.
-fn id_quality(doc: &Doc<'_>, word: &str) -> Option<u32> {
+fn id_quality(doc: &PreparedDoc<'_>, word: &str) -> Option<u32> {
     let mut best = 0;
 
-    if let Some(id) = doc.short_id {
-        let id = id.to_string();
+    if let Some(id) = doc.short_id.as_deref() {
         let q = if id == word {
             Q_EXACT
         } else if id.starts_with(word) {
@@ -151,10 +187,9 @@ fn id_quality(doc: &Doc<'_>, word: &str) -> Option<u32> {
         best = best.max(q);
     }
 
-    let uuid = doc.uuid.to_lowercase();
-    let uuid_q = if uuid == word {
+    let uuid_q = if doc.uuid == word {
         Q_EXACT
-    } else if uuid.starts_with(word) {
+    } else if doc.uuid.starts_with(word) {
         Q_PREFIX
     } else {
         0

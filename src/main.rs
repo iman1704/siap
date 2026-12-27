@@ -6,10 +6,11 @@ mod backend;
 mod search;
 mod theme;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, stdout};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
@@ -1739,6 +1740,12 @@ struct App {
     projects: Vec<String>,
     project_colors: HashMap<String, Color>,
     tasks: Vec<Task>,
+    /// UUID -> index into `tasks`, rebuilt whenever the task set changes.
+    task_index: HashMap<String, usize>,
+    /// Bumped on any task-data mutation so the derived-row cache invalidates.
+    tasks_rev: u64,
+    /// Cached derived rows/sidebar for the current revision + view state.
+    snapshot_cache: RefCell<Option<CachedSnapshot>>,
     /// Active section registry: task values plus in-memory manual names.
     sections: Vec<String>,
     /// Names added with `A`; they live for the process until a task carries
@@ -1815,6 +1822,128 @@ struct App {
     sync_stub: Option<Result<String, String>>,
 }
 
+/// Sidebar view counts computed in one pass over `tasks`.
+struct SidebarCounts {
+    inbox: usize,
+    today: usize,
+    all: usize,
+    projects: HashMap<String, usize>,
+    tags: HashMap<String, usize>,
+}
+
+impl SidebarCounts {
+    fn compute(tasks: &[Task]) -> Self {
+        let mut counts = SidebarCounts {
+            inbox: 0,
+            today: 0,
+            all: 0,
+            projects: HashMap::new(),
+            tags: HashMap::new(),
+        };
+        for t in tasks {
+            if is_inbox(t) {
+                counts.inbox += 1;
+            }
+            if is_open(t) {
+                counts.all += 1;
+                *counts.projects.entry(t.project.clone()).or_insert(0) += 1;
+                for tag in &t.tags {
+                    *counts.tags.entry(tag.clone()).or_insert(0) += 1;
+                }
+                if is_overdue(t) || is_due_today(t) || t.active {
+                    counts.today += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    fn count(&self, view: &View) -> usize {
+        match view {
+            View::Inbox => self.inbox,
+            View::Today => self.today,
+            View::All => self.all,
+            View::Project(p) => self.projects.get(p).copied().unwrap_or(0),
+            View::Tag(tag) => self.tags.get(tag).copied().unwrap_or(0),
+            View::Search => 0,
+        }
+    }
+}
+
+/// One rendered-view snapshot shared by header/list/footer/sidebar.
+struct FrameSnapshot {
+    open_rows: Vec<String>,
+    completed_rows: Vec<String>,
+    navigable_rows: Vec<NavRow>,
+    header_stats: (usize, usize, usize),
+    sidebar_rows: Vec<SidebarRow>,
+    counts: SidebarCounts,
+    active_ids: Vec<String>,
+}
+
+impl FrameSnapshot {
+    fn cursor_id(&self, cursor: usize) -> Option<String> {
+        match self.navigable_rows.get(cursor) {
+            Some(NavRow::Task(id)) | Some(NavRow::CompletedTask(id)) => Some(id.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Inputs that determine a `FrameSnapshot`; a mismatch rebuilds the cache.
+struct SnapshotKey {
+    tasks_rev: u64,
+    view: View,
+    search_query: String,
+    sections: Vec<String>,
+    collapsed: HashSet<String>,
+    projects: Vec<String>,
+    hide_empty_projects: bool,
+    hide_empty_tags: bool,
+    today: NaiveDate,
+}
+
+impl SnapshotKey {
+    fn capture(app: &App, today: NaiveDate) -> Self {
+        SnapshotKey {
+            tasks_rev: app.tasks_rev,
+            view: app.view.clone(),
+            search_query: app.search_query.clone(),
+            sections: app.sections.clone(),
+            collapsed: app.collapsed.clone(),
+            projects: app.projects.clone(),
+            hide_empty_projects: app.hide_empty_projects,
+            hide_empty_tags: app.hide_empty_tags,
+            today,
+        }
+    }
+
+    fn matches(&self, app: &App, today: NaiveDate) -> bool {
+        self.tasks_rev == app.tasks_rev
+            && self.today == today
+            && self.view == app.view
+            && self.search_query == app.search_query
+            && self.sections == app.sections
+            && self.collapsed == app.collapsed
+            && self.projects == app.projects
+            && self.hide_empty_projects == app.hide_empty_projects
+            && self.hide_empty_tags == app.hide_empty_tags
+    }
+}
+
+struct CachedSnapshot {
+    key: SnapshotKey,
+    snapshot: Rc<FrameSnapshot>,
+}
+
+/// Candidate row before sorting: section keys precomputed once per task.
+struct RowCandidate<'a> {
+    task: &'a Task,
+    score: u64,
+    section_rank: usize,
+    section_lower: String,
+}
+
 impl App {
     fn new() -> Self {
         let (theme, theme_warning) = theme::load();
@@ -1839,6 +1968,9 @@ impl App {
             projects: Vec::new(),
             project_colors: HashMap::new(),
             tasks: mock_tasks(),
+            task_index: HashMap::new(),
+            tasks_rev: 0,
+            snapshot_cache: RefCell::new(None),
             sections: Vec::new(),
             manual_sections: Vec::new(),
             cursor: 0,
@@ -1880,6 +2012,7 @@ impl App {
             #[cfg(test)]
             sync_stub: None,
         };
+        app.reindex_tasks();
         app.sync_projects();
         app.sync_sections();
         app.cursor_to_first_task();
@@ -1984,6 +2117,7 @@ impl App {
                 return false;
             }
         };
+        self.reindex_tasks();
         self.sync_projects();
         // Manual section names survive for the process even when no task carries them.
         self.sync_sections();
@@ -2231,7 +2365,25 @@ impl App {
     }
 
     fn task(&self, uuid: &str) -> Option<&Task> {
-        self.tasks.iter().find(|t| t.uuid == uuid)
+        self.task_index
+            .get(uuid)
+            .and_then(|&idx| self.tasks.get(idx))
+    }
+
+    /// Rebuild the UUID -> index map and invalidate derived rows.
+    fn reindex_tasks(&mut self) {
+        self.task_index = self
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (t.uuid.clone(), idx))
+            .collect();
+        self.tasks_changed();
+    }
+
+    /// Invalidate derived rows after an in-place task-field mutation.
+    fn tasks_changed(&mut self) {
+        self.tasks_rev = self.tasks_rev.wrapping_add(1);
     }
 
     /// Tasks this task waits on (`depends`), open only, for display.
@@ -2262,48 +2414,70 @@ impl App {
 
     /// Open (non-completed) task ids in display order: Search by relevance then
     /// urgency; flat views by urgency; project views grouped by section.
+    #[cfg(test)]
     fn open_rows(&self) -> Vec<String> {
+        self.snapshot().open_rows.clone()
+    }
+
+    #[cfg(test)]
+    fn completed_rows(&self) -> Vec<String> {
+        self.snapshot().completed_rows.clone()
+    }
+
+    fn compute_open_rows(&self) -> Vec<String> {
         let query = (self.view == View::Search)
             .then(|| search::Query::parse(&self.search_query))
             .flatten();
         let mut matcher = NucleoMatcher::new(NucleoConfig::DEFAULT);
-        let mut tops: Vec<(&Task, u64)> = self
+        let project_view = matches!(self.view, View::Project(_));
+        let mut tops: Vec<RowCandidate> = self
             .tasks
             .iter()
             .filter(|t| self.view.matches(t))
-            .filter_map(|t| match &query {
-                Some(q) => q.score(search_doc(t), &mut matcher).map(|score| (t, score)),
-                None => Some((t, 0)),
+            .filter_map(|t| {
+                let score = match &query {
+                    Some(q) => q.score(search_doc(t), &mut matcher)?,
+                    None => 0,
+                };
+                let (section_rank, section_lower) = if project_view {
+                    (self.section_rank(&t.section), t.section.to_lowercase())
+                } else {
+                    (0, String::new())
+                };
+                Some(RowCandidate {
+                    task: t,
+                    score,
+                    section_rank,
+                    section_lower,
+                })
             })
             .collect();
         if query.is_some() {
             // Search: relevance first, then urgency and ID.
-            tops.sort_by(|(a, sa), (b, sb)| {
-                sb.cmp(sa)
-                    .then_with(|| search_urgency_cmp(a, b))
-                    .then_with(|| search_id_cmp(a, b))
+            tops.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| search_urgency_cmp(a.task, b.task))
+                    .then_with(|| search_id_cmp(a.task, b.task))
             });
-        } else if matches!(
-            self.view,
-            View::Search | View::Inbox | View::Today | View::All | View::Tag(_)
-        ) {
-            tops.sort_by(|(a, _), (b, _)| {
-                search_urgency_cmp(a, b).then_with(|| a.uuid.cmp(&b.uuid))
+        } else if !project_view {
+            tops.sort_by(|a, b| {
+                search_urgency_cmp(a.task, b.task).then_with(|| a.task.uuid.cmp(&b.task.uuid))
             });
         } else {
             // Unsectioned first, then the registry order, urgency desc within.
-            tops.sort_by(|(a, _), (b, _)| {
-                self.section_rank(&a.section)
-                    .cmp(&self.section_rank(&b.section))
-                    .then_with(|| a.section.to_lowercase().cmp(&b.section.to_lowercase()))
-                    .then_with(|| search_urgency_cmp(a, b))
-                    .then_with(|| a.uuid.cmp(&b.uuid))
+            tops.sort_by(|a, b| {
+                a.section_rank
+                    .cmp(&b.section_rank)
+                    .then_with(|| a.section_lower.cmp(&b.section_lower))
+                    .then_with(|| search_urgency_cmp(a.task, b.task))
+                    .then_with(|| a.task.uuid.cmp(&b.task.uuid))
             });
         }
-        tops.into_iter().map(|(t, _)| t.uuid.clone()).collect()
+        tops.into_iter().map(|c| c.task.uuid.clone()).collect()
     }
 
-    fn completed_rows(&self) -> Vec<String> {
+    fn compute_completed_rows(&self) -> Vec<String> {
         // COMPLETED tail: at most ten, filtered by the current view (Search ranks by
         // relevance, recency tiebreaks; missing `end` sorts last).
         let query = (self.view == View::Search)
@@ -2341,6 +2515,49 @@ impl App {
         done.truncate(10);
         done.into_iter().map(|(t, _)| t.uuid.clone()).collect()
     }
+
+    /// Build the derived rows/sidebar snapshot once for the current state.
+    fn snapshot(&self) -> Rc<FrameSnapshot> {
+        let today = Local::now().date_naive();
+        let cached = {
+            let cache = self.snapshot_cache.borrow();
+            cache.as_ref().and_then(|cached| {
+                cached
+                    .key
+                    .matches(self, today)
+                    .then(|| Rc::clone(&cached.snapshot))
+            })
+        };
+        if let Some(snapshot) = cached {
+            return snapshot;
+        }
+        let snapshot = Rc::new(self.build_snapshot());
+        let key = SnapshotKey::capture(self, today);
+        *self.snapshot_cache.borrow_mut() = Some(CachedSnapshot {
+            key,
+            snapshot: Rc::clone(&snapshot),
+        });
+        snapshot
+    }
+
+    fn build_snapshot(&self) -> FrameSnapshot {
+        let open_rows = self.compute_open_rows();
+        let completed_rows = self.compute_completed_rows();
+        let navigable_rows = self.compute_navigable_rows(&open_rows, &completed_rows);
+        let header_stats = self.compute_header_stats(&open_rows);
+        let counts = SidebarCounts::compute(&self.tasks);
+        let sidebar_rows = self.compute_sidebar_rows(&counts);
+        let active_ids = self.compute_active_ids();
+        FrameSnapshot {
+            open_rows,
+            completed_rows,
+            navigable_rows,
+            header_stats,
+            sidebar_rows,
+            counts,
+            active_ids,
+        }
+    }
 }
 
 /// Navigable rows: section headers + task rows, then COMPLETED header + rows.
@@ -2355,7 +2572,7 @@ enum NavRow {
 
 impl App {
     fn clamp_cursor(&mut self) {
-        let n = self.navigable_rows().len();
+        let n = self.snapshot().navigable_rows.len();
         if n == 0 {
             self.cursor = 0;
         } else {
@@ -2364,14 +2581,11 @@ impl App {
     }
 
     fn cursor_id(&self) -> Option<String> {
-        match self.navigable_rows().get(self.cursor) {
-            Some(NavRow::Task(id)) | Some(NavRow::CompletedTask(id)) => Some(id.clone()),
-            _ => None,
-        }
+        self.snapshot().cursor_id(self.cursor)
     }
 
     fn cursor_nav(&self) -> Option<NavRow> {
-        self.navigable_rows().get(self.cursor).cloned()
+        self.snapshot().navigable_rows.get(self.cursor).cloned()
     }
 
     fn is_collapsed(&self, key: &str) -> bool {
@@ -2391,26 +2605,28 @@ impl App {
     /// Visible rows, honoring `collapsed`. Only project views render section
     /// headers; the COMPLETED tail stays collapsible everywhere.
     fn navigable_rows(&self) -> Vec<NavRow> {
-        let ids = self.open_rows();
+        self.snapshot().navigable_rows.clone()
+    }
+
+    fn compute_navigable_rows(&self, ids: &[String], done: &[String]) -> Vec<NavRow> {
         let mut rows = Vec::new();
         if matches!(
             self.view,
             View::Search | View::Inbox | View::Today | View::All | View::Tag(_)
         ) {
-            for id in &ids {
+            for id in ids {
                 rows.push(NavRow::Task(id.clone()));
             }
         } else {
             // Project views: unsectioned tasks render as a flat list with no
             // header on top; sections appear below it once added.
-            for (idx, id) in ids.iter().enumerate() {
+            for id in ids {
                 let unsectioned = self.task(id).is_some_and(|t| t.section.trim().is_empty());
                 if unsectioned {
-                    let _ = idx;
                     rows.push(NavRow::Task(id.clone()));
                 }
             }
-            for (label, idxs) in section_groups(self, &ids) {
+            for (label, idxs) in section_groups(self, ids) {
                 rows.push(NavRow::SectionHeader(label.clone()));
                 if !self.is_collapsed(&label) {
                     for i in idxs {
@@ -2421,12 +2637,11 @@ impl App {
                 }
             }
         }
-        let done = self.completed_rows();
         if !done.is_empty() {
             rows.push(NavRow::CompletedHeader);
             if !self.is_collapsed("COMPLETED") {
                 for id in done {
-                    rows.push(NavRow::CompletedTask(id));
+                    rows.push(NavRow::CompletedTask(id.clone()));
                 }
             }
         }
@@ -2434,7 +2649,8 @@ impl App {
     }
 
     fn cursor_to_first_task(&mut self) {
-        let rows = self.navigable_rows();
+        let snapshot = self.snapshot();
+        let rows = &snapshot.navigable_rows;
         if let Some(pos) = rows
             .iter()
             .position(|r| matches!(r, NavRow::Task(_) | NavRow::CompletedTask(_)))
@@ -2444,7 +2660,8 @@ impl App {
                 _ => self.cursor = pos,
             }
         }
-        self.clamp_cursor();
+        let n = rows.len();
+        self.cursor = if n == 0 { 0 } else { self.cursor.min(n - 1) };
     }
 
     /// Snapshot for mock undo and start counting backend writes for a new
@@ -2489,6 +2706,7 @@ impl App {
         self.undo_steps = 0;
         if let Some(snap) = self.undo_snapshot.take() {
             self.tasks = snap.tasks;
+            self.reindex_tasks();
             self.sections = snap.sections;
             self.manual_sections = snap.manual_sections;
             self.selected.clear();
@@ -2502,23 +2720,7 @@ impl App {
         }
     }
 
-    fn count_for(&self, view: &View) -> usize {
-        if *view == View::Search {
-            let Some(query) = search::Query::parse(&self.search_query) else {
-                return self.tasks.iter().filter(|t| view.matches(t)).count();
-            };
-            let mut matcher = NucleoMatcher::new(NucleoConfig::DEFAULT);
-            return self
-                .tasks
-                .iter()
-                .filter(|t| view.matches(t) && query.score(search_doc(t), &mut matcher).is_some())
-                .count();
-        }
-        self.tasks.iter().filter(|t| view.matches(t)).count()
-    }
-
-    fn header_stats(&self) -> (usize, usize, usize) {
-        let rows = self.open_rows();
+    fn compute_header_stats(&self, rows: &[String]) -> (usize, usize, usize) {
         let open = rows.len();
         let today = rows
             .iter()
@@ -2546,7 +2748,7 @@ impl App {
         self.extend_visual();
     }
     fn move_down(&mut self) {
-        let n = self.navigable_rows().len();
+        let n = self.snapshot().navigable_rows.len();
         if n > 0 {
             self.cursor = (self.cursor + 1).min(n - 1);
             self.extend_visual();
@@ -2698,15 +2900,22 @@ impl App {
     /// Sidebar stops: pinned views, PROJECTS header + visible projects, TAGS
     /// header + visible tags. Search stays `/`-only.
     fn sidebar_rows(&self) -> Vec<SidebarRow> {
+        self.snapshot().sidebar_rows.clone()
+    }
+
+    fn compute_sidebar_rows(&self, counts: &SidebarCounts) -> Vec<SidebarRow> {
         let mut rows = vec![
             SidebarRow::View(View::Inbox),
             SidebarRow::View(View::Today),
             SidebarRow::View(View::All),
             SidebarRow::Toggle(SidebarToggle::Projects),
         ];
+        let keep = |view: &View, toggle: SidebarToggle| {
+            !self.hide_empty(toggle) || view == &self.view || counts.count(view) > 0
+        };
         for project in &self.projects {
             let view = View::Project(project.clone());
-            if self.keep_sidebar_view(&view, SidebarToggle::Projects) {
+            if keep(&view, SidebarToggle::Projects) {
                 rows.push(SidebarRow::View(view));
             }
         }
@@ -2719,7 +2928,7 @@ impl App {
         tags.sort();
         for tag in tags {
             let view = View::Tag(tag);
-            if self.keep_sidebar_view(&view, SidebarToggle::Tags) {
+            if keep(&view, SidebarToggle::Tags) {
                 rows.push(SidebarRow::View(view));
             }
         }
@@ -2758,12 +2967,6 @@ impl App {
         let _ = theme::write_display_prefs(&base.join("siap.toml"), &prefs);
     }
 
-    /// A project/tag row is hidden only while its filter is on, it has no open
-    /// tasks, and it is not the active view.
-    fn keep_sidebar_view(&self, view: &View, toggle: SidebarToggle) -> bool {
-        !self.hide_empty(toggle) || view == &self.view || self.count_for(view) > 0
-    }
-
     fn sync_sidebar_to_view(&mut self) {
         let rows = self.sidebar_rows();
         if let Some(idx) = rows
@@ -2786,12 +2989,6 @@ impl App {
 
     fn list_has_focus(&self) -> bool {
         !self.sidebar_focus && !self.in_edit()
-    }
-
-    fn sidebar_cursor_on_toggle(&self) -> bool {
-        self.sidebar_rows()
-            .get(self.sidebar_idx)
-            .is_some_and(|row| matches!(row, SidebarRow::Toggle(_)))
     }
 
     fn focus_sidebar(&mut self) {
@@ -2843,6 +3040,15 @@ impl App {
     /// Open tasks with `start` set, oldest start first. Powers the
     /// ACTIVE box at the sidebar bottom.
     fn active_tasks_sorted(&self) -> Vec<&Task> {
+        let snapshot = self.snapshot();
+        snapshot
+            .active_ids
+            .iter()
+            .filter_map(|id| self.task(id))
+            .collect()
+    }
+
+    fn compute_active_ids(&self) -> Vec<String> {
         let mut out: Vec<&Task> = self
             .tasks
             .iter()
@@ -2854,7 +3060,7 @@ impl App {
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => a.uuid.cmp(&b.uuid),
         });
-        out
+        out.into_iter().map(|t| t.uuid.clone()).collect()
     }
 
     fn cycle_active(&mut self, delta: isize) {
@@ -2980,6 +3186,7 @@ impl App {
                 None
             };
         }
+        self.tasks_changed();
         self.clamp_active_idx();
         self.set_toast("toggled start/stop".into());
     }
@@ -3054,6 +3261,7 @@ impl App {
                 t.active = false;
             }
         }
+        self.tasks_changed();
         self.selected.clear();
         self.visual = false;
         self.clamp_cursor();
@@ -3096,6 +3304,7 @@ impl App {
                 t.active = false;
             }
         }
+        self.tasks_changed();
         self.selected.clear();
         self.visual = false;
         self.clamp_cursor();
@@ -3140,6 +3349,7 @@ impl App {
                     t.active = false;
                 }
             }
+            self.tasks_changed();
             self.selected.clear();
             self.visual = false;
             self.clamp_cursor();
@@ -3192,6 +3402,7 @@ impl App {
                 }
             }
         }
+        self.tasks_changed();
         self.selected.clear();
         self.visual = false;
         self.set_toast(format!("retagged {} task(s)", ids.len()));
@@ -3372,6 +3583,7 @@ impl App {
                 t.section = next.clone();
             }
         }
+        self.tasks_changed();
         self.sync_sections();
         self.hold_cursor_on(&hold_id);
         if had_selection {
@@ -3491,6 +3703,7 @@ impl App {
         {
             t.section = new.to_string();
         }
+        self.tasks_changed();
         self.sync_sections();
         self.set_toast(format!("renamed {old} to {new}"));
     }
@@ -3636,6 +3849,7 @@ impl App {
             end: None,
             annotations: Vec::new(),
         });
+        self.reindex_tasks();
         self.add.clear_desc();
         self.add.clear_filter();
         self.add.picker = 0;
@@ -4091,6 +4305,7 @@ impl App {
                 _ => 3.0,
             };
         }
+        self.reindex_tasks();
         let synced = self.task(&task_id).cloned().map(|t| {
             let due = editable_due_input(&t);
             let depends = depends_display_for(self, &t);
@@ -4362,6 +4577,9 @@ impl App {
                 text,
             });
         }
+        if !used_backend {
+            self.tasks_changed();
+        }
         if let Some(p) = self.popup.as_mut() {
             p.annotation_draft.clear();
             p.annotation_cursor = 0;
@@ -4407,6 +4625,9 @@ impl App {
             if idx < t.annotations.len() {
                 t.annotations.remove(idx);
             }
+        }
+        if !used_backend {
+            self.tasks_changed();
         }
         let remaining = self
             .task(&task_id)
@@ -6245,6 +6466,7 @@ fn rule_line(width: usize, color: Color) -> Line<'static> {
 
 fn render(f: &mut ratatui::Frame, app: &App) {
     let area = f.area();
+    let snapshot = app.snapshot();
     f.render_widget(
         Block::default().style(Style::default().bg(app.theme.background)),
         area,
@@ -6262,7 +6484,7 @@ fn render(f: &mut ratatui::Frame, app: &App) {
         ])
         .split(area);
 
-    render_header(f, rows[0], app);
+    render_header(f, rows[0], app, &snapshot);
 
     let compact_list = app.popup.is_some()
         && area.width <= COMPACT_LIST_MAX_WIDTH
@@ -6282,7 +6504,7 @@ fn render(f: &mut ratatui::Frame, app: &App) {
                         Constraint::Length(1),
                     ])
                     .split(rows[1]);
-                render_sidebar(f, body[0], app);
+                render_sidebar(f, body[0], app, &snapshot);
                 body[2]
             } else {
                 rows[1]
@@ -6299,17 +6521,17 @@ fn render(f: &mut ratatui::Frame, app: &App) {
                         Constraint::Length(2),
                     ])
                     .split(center);
-                render_list(f, body[0], app, compact_list);
+                render_list(f, body[0], app, &snapshot, compact_list);
                 render_inspector(f, body[2], p, app);
             } else {
                 let body = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([Constraint::Min(30), Constraint::Length(2)])
                     .split(center);
-                render_list(f, body[0], app, false);
+                render_list(f, body[0], app, &snapshot, false);
             }
 
-            render_footer(f, rows[2], app);
+            render_footer(f, rows[2], app, &snapshot);
 
             if !split {
                 render_popup(f, rows[1], p, app);
@@ -6319,11 +6541,11 @@ fn render(f: &mut ratatui::Frame, app: &App) {
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Min(0), Constraint::Length(2)])
                 .split(rows[1]);
-            render_sidebar(f, single[0], app);
-            render_footer(f, rows[2], app);
+            render_sidebar(f, single[0], app, &snapshot);
+            render_footer(f, rows[2], app, &snapshot);
         } else {
             render_inspector(f, rows[1], p, app);
-            render_footer(f, rows[2], app);
+            render_footer(f, rows[2], app, &snapshot);
         }
     } else {
         let show_sidebar = area.width >= 80;
@@ -6337,26 +6559,26 @@ fn render(f: &mut ratatui::Frame, app: &App) {
                     Constraint::Length(1),
                 ])
                 .split(rows[1]);
-            render_sidebar(f, body[0], app);
+            render_sidebar(f, body[0], app, &snapshot);
             let list_area = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Min(30), Constraint::Length(2)])
                 .split(body[2]);
-            render_list(f, list_area[0], app, false);
+            render_list(f, list_area[0], app, &snapshot, false);
         } else if app.sidebar_has_focus() {
             let single = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Min(0), Constraint::Length(2)])
                 .split(rows[1]);
-            render_sidebar(f, single[0], app);
+            render_sidebar(f, single[0], app, &snapshot);
         } else {
             let single = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Min(30), Constraint::Length(2)])
                 .split(rows[1]);
-            render_list(f, single[0], app, false);
+            render_list(f, single[0], app, &snapshot, false);
         }
-        render_footer(f, rows[2], app);
+        render_footer(f, rows[2], app, &snapshot);
     }
 
     if app.show_help {
@@ -6399,7 +6621,7 @@ fn render_not_enough_space(f: &mut ratatui::Frame, area: Rect, app: &App) {
 }
 
 /// Top bar: `TASKS / <VIEW>` left, `open · due · active · sync` totals right.
-fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
+fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot) {
     let width = area.width as usize;
     let title = match &app.view {
         View::Search => "SEARCH".to_string(),
@@ -6421,7 +6643,7 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     ];
     if app.view == View::Search {
         left.push(Span::styled(
-            format!("  {} ", app.open_rows().len()),
+            format!("  {} ", snapshot.open_rows.len()),
             Style::default()
                 .fg(app.theme.cyan)
                 .bg(app.theme.tint)
@@ -6429,7 +6651,7 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
         ));
     }
 
-    let (open, due, active) = app.header_stats();
+    let (open, due, active) = snapshot.header_stats;
     let sync = match app.last_sync {
         Some(t) if app.sync_ok => format!("SYNC {}", t.format("%H:%M")),
         Some(_) => "SYNC FAILED".to_string(),
@@ -6467,7 +6689,7 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
 }
 
 /// Left navigation: Inbox/Today/All, PROJECTS/TAGS toggle headers, ACTIVE box.
-fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App) {
+fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot) {
     if area.width < 10 || area.height < 10 {
         return;
     }
@@ -6475,8 +6697,8 @@ fn render_sidebar(f: &mut ratatui::Frame, area: Rect, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(SIDEBAR_ACTIVE_H)])
         .split(area);
-    render_sidebar_nav(f, rows[0], app);
-    render_sidebar_active(f, rows[1], app);
+    render_sidebar_nav(f, rows[0], app, snapshot);
+    render_sidebar_active(f, rows[1], app, snapshot);
 }
 
 /// One sidebar row: left active bar, right count; active views orange.
@@ -6567,7 +6789,7 @@ fn scrollbar_position(offset: usize, total: usize, viewport: usize) -> usize {
     offset.min(max_offset) * total.saturating_sub(1) / max_offset
 }
 
-fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
+fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot) {
     let border = if app.sidebar_has_focus() {
         app.theme.ink2
     } else {
@@ -6593,7 +6815,7 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
         inner.height,
     );
     let inner_w = rows_width;
-    let rows = app.sidebar_rows();
+    let rows = &snapshot.sidebar_rows;
     let mut items: Vec<ListItem> = Vec::new();
     // Item index per cursor row, so the scroll offset keeps the row visible.
     let mut row_item: Vec<usize> = vec![0; rows.len()];
@@ -6614,7 +6836,7 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 items.push(sidebar_nav_row(
                     app,
                     label,
-                    app.count_for(view),
+                    snapshot.counts.count(view),
                     *view == app.view,
                     app.sidebar_focus && app.sidebar_idx == i,
                     inner_w,
@@ -6677,7 +6899,7 @@ fn render_sidebar_nav(f: &mut ratatui::Frame, area: Rect, app: &App) {
     }
 }
 
-fn render_sidebar_active(f: &mut ratatui::Frame, area: Rect, app: &App) {
+fn render_sidebar_active(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -6690,7 +6912,11 @@ fn render_sidebar_active(f: &mut ratatui::Frame, area: Rect, app: &App) {
         return;
     }
     let now = Local::now();
-    let active = app.active_tasks_sorted();
+    let active: Vec<&Task> = snapshot
+        .active_ids
+        .iter()
+        .filter_map(|id| app.task(id))
+        .collect();
     let mut lines: Vec<Line<'static>> = Vec::new();
     if active.is_empty() {
         lines.push(Line::from(vec![
@@ -6774,8 +7000,12 @@ fn footer_key_spans(hint: &str, key_fg: Color, rest_fg: Color) -> Vec<Span<'stat
 }
 
 /// Sidebar footer hint: `Enter` is called out only on a section button.
-fn sidebar_footer_hint(app: &App) -> String {
-    if app.sidebar_cursor_on_toggle() {
+fn sidebar_footer_hint(app: &App, snapshot: &FrameSnapshot) -> String {
+    if snapshot
+        .sidebar_rows
+        .get(app.sidebar_idx)
+        .is_some_and(|row| matches!(row, SidebarRow::Toggle(_)))
+    {
         "SIDEBAR · Enter toggle · h/j/k/l move".to_string()
     } else {
         "SIDEBAR · h/j/k/l move".to_string()
@@ -6783,7 +7013,7 @@ fn sidebar_footer_hint(app: &App) -> String {
 }
 
 /// Contextual hints + cursor position; a toast/pending action replaces hints.
-fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
+fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App, snapshot: &FrameSnapshot) {
     let width = area.width as usize;
     f.render_widget(
         Paragraph::new(rule_line(width, app.theme.line))
@@ -6794,13 +7024,14 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let mut spans = vec![Span::raw(" ")];
 
     let mut hint_color = app.theme.dim;
-    let position = app
-        .cursor_id()
+    let position = snapshot
+        .cursor_id(app.cursor)
         .and_then(|id| {
-            let rows = app.open_rows();
-            rows.iter()
+            snapshot
+                .open_rows
+                .iter()
                 .position(|x| x == &id)
-                .map(|i| (i + 1, rows.len()))
+                .map(|i| (i + 1, snapshot.open_rows.len()))
         })
         .map(|(i, n)| format!("{i:02} / {n:02}"))
         .unwrap_or_default();
@@ -6832,7 +7063,7 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
         match p.mode {
             PopupMode::View => {
                 if app.sidebar_focus {
-                    sidebar_footer_hint(app)
+                    sidebar_footer_hint(app, snapshot)
                 } else if width >= 132 {
                     "LIST · h/j/k/l move · e edit · a new · d done · s start · D delete · u undo · / search · ? help · esc close".to_string()
                 } else {
@@ -6893,7 +7124,7 @@ fn render_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     } else if app.view == View::Search {
         "SEARCH · type · ←/→ cursor · Tab/Shift+Tab/↑/↓ move · Enter go · esc return".to_string()
     } else if app.sidebar_focus {
-        sidebar_footer_hint(app)
+        sidebar_footer_hint(app, snapshot)
     } else {
         "h/j/k/l move · Enter open · a new · d done · s start · D delete · u undo · e edit · / search · ? help · q quit"
             .to_string()
@@ -7270,7 +7501,13 @@ fn cursor_section(app: &App) -> String {
     }
 }
 
-fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
+fn render_list(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    app: &App,
+    snapshot: &FrameSnapshot,
+    compact: bool,
+) {
     // `inner` must come from the bordered `block`: a default `Block`'s `inner()`
     // is a no-op that would overpaint the borders.
     let border = if app.list_has_focus() {
@@ -7292,11 +7529,11 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
     // Last column is the scrollbar gutter, shared by rows, headers, and add box.
     let rows_width = width.saturating_sub(1).max(1);
 
-    let ids = app.open_rows();
-    let done = app.completed_rows();
-    let nav = app.navigable_rows();
+    let ids = &snapshot.open_rows;
+    let done = &snapshot.completed_rows;
+    let nav = &snapshot.navigable_rows;
     let hide_project = matches!(app.view, View::Project(_)) || compact;
-    let cols = table_columns(app, &ids, &done, hide_project, compact);
+    let cols = table_columns(app, ids, done, hide_project, compact);
 
     let mut header: Vec<ListItem> = Vec::new();
     let mut header_caret: Option<(usize, usize)> = None;
@@ -7355,8 +7592,8 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
     };
     header.push(col_header);
 
-    let position = app
-        .cursor_id()
+    let position = snapshot
+        .cursor_id(app.cursor)
         .and_then(|id| {
             ids.iter()
                 .position(|x| x == &id)
@@ -7424,7 +7661,7 @@ fn render_list(f: &mut ratatui::Frame, area: Rect, app: &App, compact: bool) {
     let section_count = |label: &str| -> usize {
         ids.iter()
             .filter(|id| {
-                let s = app.task(id).map(|t| t.section.clone()).unwrap_or_default();
+                let s = app.task(id).map(|t| t.section.as_str()).unwrap_or_default();
                 if label == "UNSECTIONED" {
                     s.trim().is_empty()
                 } else {

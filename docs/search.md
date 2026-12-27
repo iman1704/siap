@@ -34,8 +34,10 @@ description match always wins.
   (urgency descending for open results, recency for the completed tail);
   empty queries skip scoring entirely.
 - No UI, query text, caret, or view state. Those live in `src/main.rs`.
-- No caching, indexing, or background work. Each caller parses the query and
-  scores the current in-memory task list.
+- No caching, indexing, or background work across calls. Each caller parses
+  the query and scores the current in-memory task list; `score` lowercases
+  the document's fields once per call and reuses those copies for every
+  query word, but does not cache lowercased task text between calls.
 - No annotations, due dates, priorities, or sections. Only the four fields
   above are searchable.
 
@@ -68,7 +70,10 @@ impl Query {
 - `parse` returns `None` for a blank query. Each word keeps its lowercased
   text and a `nucleo-matcher` pattern.
 - `score` returns a relevance score for one document, or `None` when a query
-  word matches no field. Higher is better.
+  word matches no field. Higher is better. It prepares lowercased copies of
+  the document fields (and the short-ID string) once, then scores every word
+  against those copies, avoiding per-word lowercasing/reformatting while
+  keeping the same ranking.
 
 ## Example
 
