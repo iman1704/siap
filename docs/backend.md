@@ -179,11 +179,11 @@ let out = backend::run_write(&["12", "modify", "project:work"])?;
 Unit tests run against the real `task` binary in temp `TASKDATA` dirs under
 `src/main.rs` (`smoke`), never live data; the backend's one unit covers
 the timed runner against a stub `sleep` child with a 150ms timeout (no
-real `task sync`). The suite is capped at 15 tests
+real `task sync`). The suite is capped at 17 tests
 (hard limit 20 — see `CLAUDE.md`):
 
 ```sh
-cargo test smoke     # main.rs mechanics against the real task binary (12 tests)
+cargo test smoke     # main.rs mechanics against the real task binary (13 tests)
 cargo test backend:: # timed-runner timeout unit (stub sleep child)
 cargo test search:: # search scoring units
 ```
