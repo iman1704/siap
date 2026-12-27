@@ -11,8 +11,16 @@ state. Respects `TASKDATA`/`TASKRC` so tests never touch live data.
 
 ## What it handles
 
-- Export fetching: `status.any:pending,active,waiting` for open rows
-  (`+PENDING` alone misses waiting tasks), `+COMPLETED` for the tail.
+- Export fetching: `status:pending or status:active or status:waiting` for
+  open rows (`+PENDING` alone misses future `wait:` tasks, and
+  `status.any:pending,active,waiting` is a taskwarrior 3.6 wildcard matching
+  every task, including completed/deleted), and a bounded completed tail:
+  `+COMPLETED` plus a custom report sorted `end-` with `limit:10` placed
+  before `export <report>` (taskwarrior sorts then limits; the custom report
+  needs `columns` to be recognized, and `export <report>` still emits full
+  task JSON including `depends`). This avoids shipping the entire lifetime
+  completion history on every reload; `main` still defensively sorts and
+  truncates the returned tail.
 - Sync helper: `sync_args()` builds the single `task sync` arg list used
   by the background auto-sync worker; `src/main` runs it through the
   env-aware, timeout-bounded runner on a worker thread so
@@ -92,6 +100,8 @@ pub fn build_depends_add_args(task_uuid: &str, dep_uuid: &str) -> Vec<String>;
 pub fn build_depends_remove_args(task_uuid: &str, dep_uuid: &str) -> Vec<String>;
 pub fn build_annotate_args(uuid: &str, text: &str) -> Vec<String>;
 pub fn build_denotate_args(uuid: &str, text: &str) -> Vec<String>;
+pub fn pending_args() -> Vec<String>;
+pub fn completed_args() -> Vec<String>;
 pub fn export_pending() -> Result<String, String>;
 pub fn export_completed() -> Result<String, String>;
 pub fn sync_args() -> Vec<String>;
@@ -137,7 +147,15 @@ pub fn ensure_section_uda() -> Result<String, String>;
 - `build_annotate_args` uses `annotate <text>` and `build_denotate_args`
   uses `denotate <text>` (exact-text remove). Used by the popup
   `annotation` row (`a` add, `D` remove, empty drafts refused).
-- `export_pending` / `export_completed` run the two JSON exports.
+- `pending_args` / `completed_args` are the two export arg lists;
+  `export_pending` / `export_completed` run them. `pending_args` ORs
+  `status:pending`, `status:active`, and `status:waiting` so only open tasks
+  are exported. `completed_args` selects
+  the latest 10 completed tasks by `end` descending via a custom
+  `siap_completed` report (`sort=end-`, `columns=id`) and `limit:10` before
+  `export siap_completed`; taskwarrior 3.6 rejects `sort:end-` after
+  `export` and needs `columns` for a custom report to resolve. The command
+  still returns full export JSON for those tasks.
 - `sync_args` is the pure `["sync"]` arg list for `task sync`; callers run
   it through `run_write` / `run_write_with_env` (the UI worker uses the
   timeout-bounded env-aware runner with `SYNC_TIMEOUT`) so sync shares

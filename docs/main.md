@@ -140,7 +140,8 @@ not a row grid -- carry the structure.
   done/undone and the cursor follows into or out of the tail. Collapsing the
   header persists to `siap.toml` (`hide_completed`, default `true` so the
   tail starts hidden). The tail is
-  capped at 10 recent completions (in Search, the 10 best-ranked matches).
+  capped at 10 recent completions (in Search, the 10 best-ranked matches);
+  the backend fetches only the latest 10 by `end` desc.
 - Quick-add: an outlined capture box with no fill (`a`) expands into the
   same rounded boundary: description, attribute chips (`[+ more] # tags ~ due`
   plus `* recur` one space after due, with project/priority/depends chips
@@ -231,9 +232,11 @@ not a row grid -- carry the structure.
   `D/m/d`, `u`/`Ctrl+z` single-level undo, `e` edit directly, `m` section cycle (including no section), `A`/`R`/`X`
   section prompts, `r` manual refresh, `/` Search, `?` grouped help (`/` then `q` quit; its Sections group lists `A`/`R`/`X`, mirrored by `--help`), `q` quit (only quits, never closes other surfaces).
 - Backend reads/writes cover: the open-status export
-  (`backend::pending_args`, naming pending/active/waiting since
-  `+PENDING` alone misses waiting tasks) and
-  `task +COMPLETED export`, section-UDA bootstrap with
+  (`backend::pending_args`, OR-ing pending/active/waiting since `+PENDING`
+  alone misses future `wait:` tasks) and the bounded completed tail
+  (`backend::completed_args`: `+COMPLETED` with an `end-` report and
+  `limit:10`, so lifetime history is not exported/parsed in full; the CLI
+  still returns full JSON for the selected 10), section-UDA bootstrap with
   `rc.confirmation=off`, quick-add through `task add`, inspector saves through
   `task <uuid> modify`, `start`/`stop`/`done`/`modify status:pending`/`undo`/
   `delete`, annotation `annotate`/`denotate`, depends add/remove, and section
@@ -292,10 +295,11 @@ not a row grid -- carry the structure.
 - `nucleo-matcher` — fuzzy scoring passed to `search`.
 - `search` (`src/search.rs`) — field-weighted Search ranking
   (`search::Query::parse` / `Query::score`; `search_doc` builds its `Doc`).
-- `backend` (`src/backend.rs`) — `task` subprocess (`export_pending`,
-  `export_completed`, `sync_args` for auto-sync, timeout-bounded
-  `run_write_with_env_timeout` / `SYNC_TIMEOUT` for the background sync
-  worker, `run_write` with stderr capture, `ensure_section_uda`).
+- `backend` (`src/backend.rs`) — `task` subprocess (`pending_args`,
+  `completed_args`, `export_pending`, `export_completed`, `sync_args` for
+  auto-sync, timeout-bounded `run_write_with_env_timeout` / `SYNC_TIMEOUT` for
+  the background sync worker, `run_write` with stderr capture,
+  `ensure_section_uda`).
 - `theme` (`src/theme.rs`) — palette loading/selection (`themes/<name>.toml`,
   `SIAP_THEME` → `siap.toml` → built-in, `(Theme, Option<warning>)` fallback)
   and per-launch seeding of `themes/example.toml`.
@@ -371,9 +375,12 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   its filter and keeps focus) own the sidebar cursor, and
   `cycle_active`/`clamp_active_idx` own the ACTIVE selection.
   `open_edit_directly` jumps from the list straight into EDIT.
-- `reload_from_backend` runs the two exports (`merge_exports` parses both
-  fully — malformed/truncated JSON returns `refresh failed: …`, `false`, and
-  leaves tasks/cursor/sections untouched; valid `[]` still clears) and holds
+- `reload_from_backend` runs the pending export and the bounded completed
+  export (`backend::completed_args`; `merge_exports` parses both fully,
+  defensively sorts completed tasks by `end` desc with missing `end` last,
+  caps at 10, and preserves `depends` — malformed/truncated JSON returns
+  `refresh failed: …`, `false`, and leaves tasks/cursor/sections untouched;
+  valid `[]` still clears) and holds
   the cursor by `uuid`; `refresh_from_backend` wraps it for launch/manual
   refresh and records the header state. `commit_refresh` / `refresh_after_failed_write` reload after
   a write, and `request_sync` / `poll_sync` / `apply_sync_result` own the

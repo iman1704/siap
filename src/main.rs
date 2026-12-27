@@ -854,8 +854,10 @@ fn tasks_from_export(json: &str, now: DateTime<Local>) -> Result<Vec<Task>, Stri
 }
 
 /// Merge pending + completed exports: `depends` links survive the split;
-/// the completed tail is capped at 10 recent by `end` desc. Both exports
-/// must parse fully — any failure is an error, never a partial list.
+/// the completed tail is capped at 10 recent by `end` desc (missing `end`
+/// sorts last). The backend asks for the bounded latest-10 report, but this
+/// still defensively sorts/truncates the small result. Both exports must
+/// parse fully — any failure is an error, never a partial list.
 fn merge_exports(
     pending_json: &str,
     completed_json: &str,
@@ -1956,7 +1958,9 @@ impl App {
         let pending_args = backend::pending_args();
         let pending_refs: Vec<&str> = pending_args.iter().map(String::as_str).collect();
         let pending = self.run_backend(&pending_refs);
-        let completed = self.run_backend(&["+COMPLETED", "export"]);
+        let completed_args = backend::completed_args();
+        let completed_refs: Vec<&str> = completed_args.iter().map(String::as_str).collect();
+        let completed = self.run_backend(&completed_refs);
         let (pending_json, completed_json) = match (pending, completed) {
             (Ok(p), Ok(c)) => (p, c),
             (Err(e), _) | (_, Err(e)) => {
@@ -8604,13 +8608,25 @@ mod smoke {
             app.run_backend(&refs).expect("seed add");
         }
         app.refresh_from_backend();
-        let ids: Vec<String> = app.tasks.iter().map(|t| t.uuid.clone()).collect();
+        let ids: Vec<String> = (0..12)
+            .map(|i| uuid_of(&app, &format!("tail live {i:02}")))
+            .collect();
         app.complete_ids(&ids);
         assert_eq!(app.toast, "completed 12 task(s)");
+        // Pin distinct completion times so "latest 10" is deterministic,
+        // independent of how fast the completes run.
+        for (i, id) in ids.iter().enumerate() {
+            let end = format!("202501{:02}T000000Z", i + 1);
+            let modify = format!("end:{end}");
+            app.run_backend(&[id.as_str(), "modify", modify.as_str()])
+                .expect("end timestamp stamps");
+        }
+        app.refresh_from_backend();
 
         app.view = View::All;
         let tail = app.completed_rows();
-        assert_eq!(tail.len(), 10, "completed tail capped at 10");
+        let expected: Vec<String> = ids[2..].iter().rev().cloned().collect();
+        assert_eq!(tail, expected, "tail is exactly the latest 10 by end desc");
         let ends: Vec<Option<String>> = tail
             .iter()
             .map(|id| app.task(id).unwrap().end.clone())

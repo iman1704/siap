@@ -167,12 +167,35 @@ fn run_timed_command(
     }
 }
 
+/// Open rows: OR the three open statuses. `+PENDING` alone misses future
+/// `wait:` tasks, and `status.any:pending,active,waiting` is a taskwarrior
+/// 3.6 wildcard that matches every task (including completed/deleted), so
+/// neither works. Boolean `or` filters in the command's arg tokens keep this
+/// export bounded to open tasks.
 pub fn pending_args() -> Vec<String> {
-    vec!["status.any:pending,active,waiting".into(), "export".into()]
+    vec![
+        "status:pending".into(),
+        "or".into(),
+        "status:active".into(),
+        "or".into(),
+        "status:waiting".into(),
+        "export".into(),
+    ]
 }
 
+/// Bounded completed tail: a custom report sorted by `end` descending, with
+/// `limit:10` parsed before `export` so taskwarrior sorts then limits. The
+/// report needs `columns` to be recognized; `export <report>` still emits full
+/// task JSON (including `depends`). Callers still sort/truncate defensively.
 pub fn completed_args() -> Vec<String> {
-    vec!["+COMPLETED".into(), "export".into()]
+    vec![
+        "+COMPLETED".into(),
+        "rc.report.siap_completed.sort=end-".into(),
+        "rc.report.siap_completed.columns=id".into(),
+        "limit:10".into(),
+        "export".into(),
+        "siap_completed".into(),
+    ]
 }
 
 pub fn sync_args() -> Vec<String> {
@@ -187,7 +210,8 @@ pub fn export_pending() -> Result<String, String> {
     run_write(&refs)
 }
 
-/// Export completed tasks (`+COMPLETED`) as JSON for the capped tail.
+/// Export the latest 10 completed tasks (`+COMPLETED`, report-sorted by
+/// `end` desc) as JSON for the capped tail.
 pub fn export_completed() -> Result<String, String> {
     let args = completed_args();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
