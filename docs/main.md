@@ -229,7 +229,7 @@ not a row grid -- carry the structure.
   to keep the caret visible. Search input scrolls the same way.
 - Operations: `s` start/stop, `d` done/undone toggle, `D` delete behind a
   `y/n` confirm, `space` toggle selection, `v` VISUAL range with bulk
-  `D/m/d`, `u`/`Ctrl+z` single-level undo, `e` edit directly, `m` section cycle (including no section), `A`/`R`/`X`
+  `D/m/d`, `u`/`Ctrl+z` single-level undo of the whole last action (see below), `e` edit directly, `m` section cycle (including no section), `A`/`R`/`X`
   section prompts, `r` manual refresh, `/` Search, `?` grouped help (`/` then `q` quit; its Sections group lists `A`/`R`/`X`, mirrored by `--help`), `q` quit (only quits, never closes other surfaces).
 - Backend reads/writes cover: the open-status export
   (`backend::pending_args`, OR-ing pending/active/waiting since `+PENDING`
@@ -256,8 +256,22 @@ not a row grid -- carry the structure.
   (`sync timed out after 30s`), so `sync_rx` clears, the list re-exports,
   the header marks failure, and any queued follow-up runs — the UI never
   blocks on the network. Syncs never overlap: a write during an
-  in-flight sync queues one follow-up. Failures toast and preserve list,
-  selection, and cursor.
+  in-flight sync queues one follow-up. A failed write toasts: when nothing
+  landed, list, selection, and cursor are preserved; when earlier commands
+  of the same batch/action already landed, the list is re-exported
+  (`refresh_after_failed_write`, cursor/selection held by `uuid`) so the UI
+  shows the partial result instead of going stale, the failure toast
+  survives, and the header marks `SYNC FAILED` with a queued sync.
+  Undo counts the successful backend write commands of the last action
+  (`undo_steps`, reset by each action's `push_undo`; reads, syncs, failed
+  commands, and read-only refreshes never count) and runs
+  `task rc.confirmation=no undo` that many times, so a bulk done/delete/
+  retag, section move, or multi-step popup save (modify + depends, plus
+  recurrence detach/delete steps) reverts as a whole. Undoing a failed
+  partial action reverts exactly the writes that landed; a partial undo
+  keeps the remaining steps undoable. An action that wrote nothing (e.g.
+  a validation-rejected save) undoes nothing instead of draining
+  Taskwarrior's undo stack. Mock mode keeps the snapshot undo.
 
 ## What it does not handle
 
@@ -426,9 +440,10 @@ fn search_doc(t: &Task) -> search::Doc<'_>;
   binary in temp `TASKDATA` dirs: start/stop/done with cursor held by uuid,
   quick-add persistence, popup edit save, section-move persistence, depends
   blocking, recurrence clearing, Inbox/project view isolation, failed-sync
-  keep-local behaviour, the capped completed tail, and backend undo — plus
+  keep-local behaviour, the capped completed tail, and backend undo
+  (single, bulk, and partial-failure reload + prefix undo) — plus
   pure section-registry ordering, add-box caret placement, and multibyte
-  `wrap_text` chunking. The suite is capped at 16 tests (hard limit 20 —
+  `wrap_text` chunking. The suite is capped at 17 tests (hard limit 20 —
   see `CLAUDE.md`).
 
 ## Example

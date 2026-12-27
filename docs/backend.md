@@ -125,8 +125,9 @@ pub fn ensure_section_uda() -> Result<String, String>;
   so the UI refuses recur-without-due before the write).
 - `build_start_args` / `build_stop_args` / `build_done_args` /
   `build_undone_args` key the lifecycle commands by `uuid` (`done` completes,
-  `modify status:pending` reopens); `build_undo_args` reverts the last
-  backend change; `build_delete_args` prefixes
+  `modify status:pending` reopens); `build_undo_args` reverts one backend
+  change (the caller repeats it once per write command of the action being
+  undone); `build_delete_args` prefixes
   `rc.confirmation=no` since the UI already confirms (the subprocess
   has no stdin to answer the prompt).
 - `build_recur_delete_args` adds `rc.recurrence.confirmation=no` so

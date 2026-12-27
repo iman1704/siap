@@ -1749,6 +1749,11 @@ struct App {
     /// Cursor can land on headers; `Enter` toggles. Survives refresh.
     collapsed: HashSet<String>,
     undo_snapshot: Option<UndoState>,
+    /// Successful backend write commands issued since the last `push_undo`
+    /// (one user action). Backend undo repeats `task undo` this many times
+    /// so a bulk/multi-step action reverts as a whole. Reads, syncs, and
+    /// failed commands never count; a new action resets it via `push_undo`.
+    undo_steps: usize,
     /// View to return to when leaving Search (`/` opens it as a mode).
     search_origin: Option<View>,
     list_offset: Cell<usize>,
@@ -1839,6 +1844,7 @@ impl App {
             cursor: 0,
             collapsed,
             undo_snapshot: None,
+            undo_steps: 0,
             search_origin: None,
             list_offset: Cell::new(0),
             selected: HashSet::new(),
@@ -1981,6 +1987,10 @@ impl App {
         self.sync_projects();
         // Manual section names survive for the process even when no task carries them.
         self.sync_sections();
+        // Drop selection ids the re-export no longer contains (a partial
+        // write may have landed deletes); surviving ids keep their selection.
+        let live: HashSet<&str> = self.tasks.iter().map(|t| t.uuid.as_str()).collect();
+        self.selected.retain(|u| live.contains(u.as_str()));
         if let Some(id) = hold {
             let rows = self.navigable_rows();
             if let Some(idx) = rows.iter().position(|r| match r {
@@ -2141,12 +2151,18 @@ impl App {
     }
 
     /// Re-export after a partial write without replacing the toast, then queue sync.
+    /// The caller's failure toast survives even a failed re-export; the header
+    /// (`sync_ok` false) and a queued sync carry the refresh problem instead.
     fn refresh_after_failed_write(&mut self) {
+        let saved_toast = self.toast.clone();
         if self.reload_from_backend() {
-            self.request_sync(Some(self.toast.clone()));
+            self.request_sync(Some(saved_toast));
         } else {
             self.last_sync = Some(Local::now());
             self.sync_ok = false;
+            if !saved_toast.is_empty() {
+                self.set_toast(saved_toast);
+            }
             self.request_sync(None);
         }
     }
@@ -2166,8 +2182,20 @@ impl App {
         }
     }
 
+    /// Record one successful backend write toward the current action's undo
+    /// step count. Reads/syncs never call this; `track` is false for the undo
+    /// commands themselves so undoing never inflates the count it consumes.
+    fn note_backend_write(&mut self, track: bool) {
+        if track && self.uses_backend() {
+            self.undo_steps = self.undo_steps.saturating_add(1);
+        }
+    }
+
     /// Run backend writes in order, re-export, then queue sync. A failed write
-    /// toasts and preserves list/selection/cursor (no sync); a failed sync still
+    /// toasts; when earlier batches already landed, the list is re-exported
+    /// (`refresh_after_failed_write`, cursor held by uuid) so the UI shows the
+    /// partial result instead of going stale, and the returned count lets
+    /// undo track exactly the writes that succeeded. A failed sync still
     /// re-exports — the local write is kept and the header marks the failure.
     fn backend_commit(
         &mut self,
@@ -2175,14 +2203,31 @@ impl App {
         ok_toast: &str,
         fail_prefix: &str,
     ) -> bool {
+        self.backend_commit_inner(batches, ok_toast, fail_prefix, true)
+            .0
+    }
+
+    fn backend_commit_inner(
+        &mut self,
+        batches: &[Vec<String>],
+        ok_toast: &str,
+        fail_prefix: &str,
+        track: bool,
+    ) -> (bool, usize) {
+        let mut completed = 0;
         for args in batches {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             if let Err(e) = self.run_backend(&refs) {
                 self.set_toast(format!("{fail_prefix}: {e}"));
-                return false;
+                if completed > 0 {
+                    self.refresh_after_failed_write();
+                }
+                return (false, completed);
             }
+            completed += 1;
+            self.note_backend_write(track);
         }
-        self.commit_refresh(ok_toast)
+        (self.commit_refresh(ok_toast), completed)
     }
 
     fn task(&self, uuid: &str) -> Option<&Task> {
@@ -2402,23 +2447,46 @@ impl App {
         self.clamp_cursor();
     }
 
+    /// Snapshot for mock undo and start counting backend writes for a new
+    /// action; the count is what backend undo replays, in reverse.
     fn push_undo(&mut self) {
         self.undo_snapshot = Some(UndoState {
             tasks: self.tasks.clone(),
             sections: self.sections.clone(),
             manual_sections: self.manual_sections.clone(),
         });
+        self.undo_steps = 0;
     }
 
     fn undo(&mut self) {
         if self.uses_backend() {
-            let batch = vec!["rc.confirmation=no".to_string(), "undo".to_string()];
-            if self.backend_commit(&[batch], "undone", "undo failed") {
+            // One `task undo` per backend write of the last action, so a
+            // bulk done/delete/retag/save reverts as a whole. Zero steps
+            // means the last action wrote nothing (validation refused it,
+            // reads/refreshes never count): nothing to undo, and the task
+            // undo stack must not be drained by mistake.
+            if self.undo_steps == 0 {
+                self.set_toast("nothing to undo".into());
+                return;
+            }
+            let steps = self.undo_steps;
+            let batches: Vec<Vec<String>> =
+                (0..steps).map(|_| backend::build_undo_args()).collect();
+            let (ok, undone) = self.backend_commit_inner(&batches, "undone", "undo failed", false);
+            if ok {
                 self.undo_snapshot = None;
+                self.undo_steps = 0;
                 self.cursor_to_first_task();
+            } else {
+                // `undone` steps already reverted; keep the remainder undoable.
+                self.undo_steps = steps.saturating_sub(undone);
+                if self.undo_steps == 0 {
+                    self.undo_snapshot = None;
+                }
             }
             return;
         }
+        self.undo_steps = 0;
         if let Some(snap) = self.undo_snapshot.take() {
             self.tasks = snap.tasks;
             self.sections = snap.sections;
@@ -3736,7 +3804,8 @@ impl App {
     }
     /// Delete a recurring template and its later pending occurrences, keeping the
     /// edited and earlier ones. Missing UUIDs count as already deleted, so a
-    /// partly finished cleanup can be retried.
+    /// partly finished cleanup can be retried. Each landed delete counts
+    /// toward the action's backend undo steps (missing tasks write nothing).
     fn remove_recurring_series(&mut self, parent: &str, siblings: &[String]) -> Result<(), String> {
         let mut doomed = Vec::with_capacity(siblings.len() + 1);
         if !parent.is_empty() {
@@ -3747,7 +3816,7 @@ impl App {
             let args = backend::build_recur_delete_args(&uuid);
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match self.run_backend(&refs) {
-                Ok(_) => {}
+                Ok(_) => self.note_backend_write(true),
                 Err(e) if is_missing_task_error(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -3756,10 +3825,18 @@ impl App {
         Ok(())
     }
 
-    fn detach_recurring_task(&self, uuid: &str) -> Result<(), String> {
-        let args = backend::build_detach_recur_args(uuid);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run_backend(&refs).map(|_| ())
+    fn detach_recurring_task(&mut self, uuid: &str) -> Result<(), String> {
+        if self.uses_backend() {
+            let args = backend::build_detach_recur_args(uuid);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = self.run_backend(&refs).map(|_| ());
+            if out.is_ok() {
+                self.note_backend_write(true);
+            }
+            out
+        } else {
+            Ok(())
+        }
     }
 
     fn begin_popup_field_edit(&mut self) {
@@ -3896,9 +3973,12 @@ impl App {
             );
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match self.run_backend(&refs) {
-                Ok(_) => {}
+                Ok(_) => self.note_backend_write(true),
                 Err(e) => {
                     self.set_toast(format!("save failed: {e}"));
+                    // Earlier recurrence steps may have landed; re-export so
+                    // the list/popup never show the pre-write state.
+                    self.refresh_after_failed_write();
                     return;
                 }
             }
@@ -3907,19 +3987,25 @@ impl App {
             for dep in added {
                 let args = backend::build_depends_add_args(&task_id, dep);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                if let Err(e) = self.run_backend(&refs) {
-                    self.set_toast(format!("depends failed: {e}"));
-                    self.refresh_after_failed_write();
-                    return;
+                match self.run_backend(&refs) {
+                    Ok(_) => self.note_backend_write(true),
+                    Err(e) => {
+                        self.set_toast(format!("depends failed: {e}"));
+                        self.refresh_after_failed_write();
+                        return;
+                    }
                 }
             }
             for dep in removed {
                 let args = backend::build_depends_remove_args(&task_id, dep);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                if let Err(e) = self.run_backend(&refs) {
-                    self.set_toast(format!("depends failed: {e}"));
-                    self.refresh_after_failed_write();
-                    return;
+                match self.run_backend(&refs) {
+                    Ok(_) => self.note_backend_write(true),
+                    Err(e) => {
+                        self.set_toast(format!("depends failed: {e}"));
+                        self.refresh_after_failed_write();
+                        return;
+                    }
                 }
             }
             self.commit_refresh("saved");
@@ -8646,18 +8732,56 @@ mod smoke {
 
     #[test]
     fn undo_restores_last_completion() {
+        // Mechanic: one Ctrl-Z reverts every backend command of the last
+        // action (bulk/partial included); reads between write and undo do
+        // not corrupt the step count.
         let mut app = backend_app();
         app.view = View::All;
-        seed(&mut app, &["undo me"]);
+        seed(&mut app, &["undo me", "bulk two"]);
         let id = uuid_of(&app, "undo me");
+        let two = uuid_of(&app, "bulk two");
         goto(&mut app, &id);
         app.single_done();
         assert_eq!(app.task(&id).unwrap().status, "completed");
+        app.refresh_from_backend();
         app.undo();
         assert_eq!(
             app.task(&id).unwrap().status,
             "pending",
             "backend undo reopens the task"
+        );
+        // Bulk completion is two `task done` commands; one undo reverts both.
+        app.complete_ids(&[id.clone(), two.clone()]);
+        assert_eq!(app.task(&id).unwrap().status, "completed");
+        assert_eq!(app.task(&two).unwrap().status, "completed");
+        app.undo();
+        assert_eq!(app.task(&id).unwrap().status, "pending", "undo step 1");
+        assert_eq!(app.task(&two).unwrap().status, "pending", "undo step 2");
+        // Partial failure: first batch lands, second targets a missing uuid.
+        // The list reloads to show the landed prefix (toast preserved), and
+        // undo reverts exactly that prefix.
+        let batches = vec![
+            backend::build_tag_args(&id, &["landed".to_string()], &[]),
+            backend::build_tag_args(
+                "00000000-0000-0000-0000-000000000000",
+                &["boom".to_string()],
+                &[],
+            ),
+        ];
+        assert!(!app.backend_commit(&batches, "tagged", "tag failed"));
+        assert!(
+            app.toast.contains("tag failed"),
+            "failure toast survives the reload: {}",
+            app.toast
+        );
+        assert!(
+            app.task(&id).unwrap().tags.iter().any(|t| t == "landed"),
+            "landed write shows after partial-failure reload"
+        );
+        app.undo();
+        assert!(
+            !app.task(&id).unwrap().tags.iter().any(|t| t == "landed"),
+            "undo reverts the landed prefix of the failed action"
         );
     }
 
