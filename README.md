@@ -54,8 +54,8 @@ brew uninstall siap
 ```
 
 ## Roadmap
-- [ ] Sync
-- [ ] Color themes
+- [x] Sync
+- [x] Color themes
 - [ ] Custom hotkeys
 
 ## License
